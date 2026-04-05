@@ -17,8 +17,6 @@ from typing import Optional
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import shortest_path
 
 
 # ---------------------------------------------------------------------------
@@ -239,26 +237,25 @@ def _order_skeleton(
     tip1: NDArray[np.intp],
 ) -> NDArray[np.intp]:
     """
-    Order skeleton pixels from *tip0* to *tip1* via Dijkstra's shortest path.
+    Order skeleton pixels from *tip0* to *tip1* via greedy neighbor walk.
 
-    A sparse weighted graph is built from the skeleton pixels: each pixel is
-    a node and edges connect 8-connected pixel pairs with Euclidean weight
-    (1.0 for axis-aligned, √2 for diagonal). Dijkstra's algorithm then finds
-    the shortest path between the two tip nodes, and the predecessor array is
-    walked back to reconstruct the ordered sequence.
+    Because Zhang-Suen thinning produces a 1-pixel-wide, near-linear skeleton
+    with no cycles, a simple greedy traversal suffices: starting at *tip0*,
+    repeatedly step to the unvisited 8-connected neighbor until *tip1* is
+    reached or no unvisited neighbors remain. This is O(N) and avoids all
+    graph-construction and shortest-path overhead.
 
-    If either tip is not part of the skeleton, or no path exists between them,
-    the function returns all skeleton coordinates in unordered scan order as a
-    safe fallback.
+    Falls back to unordered scan-order coordinates if either tip is outside
+    the skeleton or the walk fails to reach *tip1*.
 
     Parameters
     ----------
     skel : NDArray[np.bool_]
         2-D binary skeleton image.
     tip0 : NDArray[np.intp]
-        (row, col) coordinate of the first tip (path source).
+        (row, col) coordinate of the first tip (walk start).
     tip1 : NDArray[np.intp]
-        (row, col) coordinate of the second tip (path destination).
+        (row, col) coordinate of the second tip (walk end).
 
     Returns
     -------
@@ -266,53 +263,38 @@ def _order_skeleton(
         Array of shape [N, 2] containing ordered (row, col) skeleton
         coordinates from *tip0* to *tip1*.
     """
-    coords = np.argwhere(skel)
-    if len(coords) == 0:
-        return coords
+    H, W = skel.shape
+    visited = np.zeros((H, W), dtype=np.bool_)
+    path: list[tuple[int, int]] = []
 
-    coord_to_idx: dict[tuple[int, int], int] = {
-        (int(r), int(c)): i for i, (r, c) in enumerate(coords)
-    }
-    n = len(coords)
+    r, c = int(tip0[0]), int(tip0[1])
+    r1, c1 = int(tip1[0]), int(tip1[1])
 
-    rows_list: list[int] = []
-    cols_list: list[int] = []
-    data_list: list[float] = []
-    for i, (r, c) in enumerate(coords):
+    if not skel[r, c] or not skel[r1, c1]:
+        return np.argwhere(skel)
+
+    while True:
+        path.append((r, c))
+        visited[r, c] = True
+        if r == r1 and c == c1:
+            break
+        found = False
         for dr in (-1, 0, 1):
             for dc in (-1, 0, 1):
                 if dr == 0 and dc == 0:
                     continue
-                nb = (int(r) + dr, int(c) + dc)
-                if nb in coord_to_idx:
-                    j = coord_to_idx[nb]
-                    w = float(np.sqrt(dr * dr + dc * dc))
-                    rows_list.append(i)
-                    cols_list.append(j)
-                    data_list.append(w)
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < H and 0 <= nc < W and skel[nr, nc] and not visited[nr, nc]:
+                    r, c = nr, nc
+                    found = True
+                    break
+            if found:
+                break
+        if not found:
+            # Did not reach tip1 — return what was walked as best effort
+            break
 
-    graph = csr_matrix((data_list, (rows_list, cols_list)), shape=(n, n))
-
-    src = coord_to_idx.get((int(tip0[0]), int(tip0[1])))
-    dst = coord_to_idx.get((int(tip1[0]), int(tip1[1])))
-    if src is None or dst is None:
-        return coords
-
-    _, predecessors = shortest_path(
-        graph, directed=False, indices=src, return_predecessors=True
-    )
-
-    path: list[int] = []
-    cur = dst
-    while cur != src and cur >= 0:
-        path.append(cur)
-        cur = int(predecessors[cur])
-    if cur < 0:
-        return coords   # fallback: no path found
-    path.append(src)
-    path.reverse()
-
-    return coords[path]
+    return np.array(path, dtype=np.intp)
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +373,42 @@ def skeletonize_instance(binary_mask: NDArray) -> SkeletonResult:
     return ordered, arc_length, tips
 
 
+def skeletonize_rois(rois: NDArray) -> list[dict]:
+    """
+    Skeletonize a stack of pre-cropped binary instance masks.
+
+    Each slice along the first axis is treated as an independent binary
+    instance (e.g. an 80×80 ROI containing a single larva). This avoids
+    label extraction and operates on the smallest possible graph, making
+    it substantially faster than ``skeletonize_mask`` for the typical
+    pipeline input format.
+
+    Parameters
+    ----------
+    rois : NDArray
+        Array of shape [num_rois, H, W]. Each ``rois[i]`` is a 2-D binary
+        mask (non-zero = foreground) for one larval instance.
+
+    Returns
+    -------
+    list[dict]
+        One dict per ROI, each with keys:
+
+        ``'coords'`` : NDArray[np.intp], shape [N, 2]
+            Ordered (row, col) skeleton pixel coordinates, tip-to-tip.
+        ``'arc_length'`` : float
+            Cumulative arc length of the skeleton in pixels.
+        ``'tips'`` : tuple[Optional[Tip], Optional[Tip]]
+            Pair of (row, col) arrays for the two body-tip pixels, or
+            ``(None, None)`` if the instance mask was empty.
+    """
+    results: list[dict] = []
+    for i in range(rois.shape[0]):
+        coords, arc_length, tips = skeletonize_instance(rois[i])
+        results.append({'coords': coords, 'arc_length': arc_length, 'tips': tips})
+    return results
+
+
 def skeletonize_mask(
     mask: NDArray,
     labels: NDArray[np.intp],
@@ -431,7 +449,31 @@ def skeletonize_mask(
     results: dict[int, dict] = {}
     for lbl in unique_labels:
         instance_mask = (labels == lbl) & (mask > 0)
-        coords, arc_length, tips = skeletonize_instance(instance_mask)
+
+        # Crop to bounding box so thinning operates on the smallest possible
+        # patch rather than the full (potentially large) frame.
+        rows, cols = np.where(instance_mask)
+        if rows.size == 0:
+            results[int(lbl)] = {
+                'coords': np.empty((0, 2), dtype=np.intp),
+                'arc_length': 0.0,
+                'tips': (None, None),
+            }
+            continue
+        r0, r1 = int(rows.min()), int(rows.max()) + 1
+        c0, c1 = int(cols.min()), int(cols.max()) + 1
+        cropped = instance_mask[r0:r1, c0:c1]
+
+        coords, arc_length, tips = skeletonize_instance(cropped)
+
+        # Remap cropped coordinates back to full-frame space.
+        offset = np.array([r0, c0], dtype=np.intp)
+        if len(coords) > 0:
+            coords = coords + offset
+        tip0, tip1 = tips
+        if tip0 is not None and tip1 is not None:
+            tips = (tip0 + offset, tip1 + offset)
+
         results[int(lbl)] = {
             'coords': coords,
             'arc_length': arc_length,

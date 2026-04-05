@@ -12,11 +12,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Stop after each task and wait for approval before continuing.
 - Run tests after any code changes.
 - All functions must have type hints on inputs and outputs and a docstring.
+- All unit tests go in `/unittest`. Test files are named `test_<module>.py`.
 
 ## Commands
 
 ```bash
-# Run tests
+# Activate venv
+source ~/.venv/embryomotility/bin/activate
+
+# Run unit tests
+pytest unittest/
+
+# Run visual tests
 python tracking/skeletonizer/test.py
 ```
 
@@ -31,9 +38,9 @@ The `tracking/` package is the sole module. `tracking/__init__.py` defines:
 - `safe_join(base, *parts)` — constructs a `Path` from optional base + parts
 - `@path_file` / `@path_indexed_file` — decorators that wrap a function returning a `DIR_SCHEMA` key; the decorated function takes `(dir_data)` or `(idx, dir_data)` and returns the resolved `Path`, creating parent directories automatically
 
-Planned submodules (not yet implemented):
-- `tracking/skeletonizer/` — skeletonizes larval binary masks; entry is a function accepting mask and labels arrays
-- `tracking/tracker.py` — detection parsing, Kalman filtering, Hungarian assignment, and occlusion detection
+Implemented submodules:
+- `tracking/skeletonizer/` — skeletonizes larval binary masks; entry points are `skeletonize_instance(binary_mask)` and `skeletonize_mask(mask, labels)`
+- `tracking/tracker.py` — detection parsing (`DetectionParser`), Kalman filtering (`KalmanTrack`), multi-target tracking with Hungarian assignment and occlusion detection (`Track`, `Tracker`)
 
 ## Data Schema
 
@@ -58,25 +65,43 @@ data_root/
 └── validation/masks/
 ```
 
-Planned outputs written by tracker:
-- `processing/trajectories.csv` — centroid + speed per track per frame
+Outputs written by tracker (accumulated from `Tracker.update()` return values):
+- `processing/trajectories.csv` — centroid + speed + occluded flag per track per frame
 - `processing/skeletons.csv` — ordered skeleton points per track per frame
-- `processing/metrics.csv` — per-track summary on clean frames only
-- `processing/occlusions.csv` — collision events with timestamp and track IDs
+- `processing/metrics.csv` — per-track summary on clean (non-occluded) frames only
+- `processing/occlusions.csv` — collision events with frame index, timestamp, involved track IDs, and merged-blob centroid
 
 ## L1 Detection and Segmentation
 
 Currently relying on legacy L1 segmentations. Images are captured every 5 seconds for 300 minutes; 8–12 embryos per field with roughly synchronized staging. Each ROI is 80×80 pixels.
 
-## Skeletonization
+## Pipeline Summary
 
-Each larval instance mask is skeletonized. Endpoint pixels (neighbours == 1) are the two body tips; the skeleton is ordered tip-to-tip via least-cost path. Output: ordered coordinate array, arc length in pixels, tip positions.
+### Stage 1 — Skeletonization (`tracking/skeletonizer`)
 
-## Tracking Pipeline (planned)
+Each larval instance mask is skeletonized using Zhang-Suen morphological thinning (vectorised numpy; no scikit-image dependency). Each instance is cropped to its bounding box before thinning. Endpoint pixels (exactly one 8-connected skeleton neighbour) are identified as the two body tips; the skeleton is ordered tip-to-tip via a greedy 8-connected neighbour walk.
 
-1. **Detection parsing** — each non-zero label → dict with `{label, cx, cy, area, skeleton, arc_length, tips}`
-2. **Kalman filter** — 4-state constant-velocity model `[x, y, vx, vy]`; all tracks predict before association each frame
-3. **Hungarian assignment** — cost matrix of Euclidean distances; `scipy.optimize.linear_sum_assignment`; assignments > `--max-dist` are gated out; unmatched detections spawn new tracks; unmatched tracks pruned after `--max-missed` frames
-4. **Occlusion detection** — if matched detection area > `--area-ratio × track rolling mean area`, a collision is inferred; Kalman continues predicting through occlusion to maintain identity
+Entry points:
+- `skeletonize_instance(binary_mask)` → `(coords, arc_length, (tip0, tip1))`
+- `skeletonize_mask(mask, labels)` → dict keyed by label value
+- `skeletonize_rois(rois)` → operates on pre-cropped 80×80 ROI stacks
 
-Key CLI parameters: `--px-um`, `--max-dist`, `--max-missed`, `--area-ratio`.
+### Stage 2 — Detection Parsing (`tracking/tracker.DetectionParser`)
+
+Converts a frame's `(mask, labels)` pair into a list of detection dicts. Each non-zero label matching `larva_label` becomes one dict: `{label, cx, cy, area, skeleton, arc_length, tips}`. Skeletonization is called internally via `skeletonize_mask`.
+
+### Stage 3 — Multi-Target Tracking (`tracking/tracker.Tracker`)
+
+`Tracker.update(frame_idx, detections)` runs these steps each frame:
+
+1. **Predict** — all active `KalmanTrack` instances (4-state constant-velocity model `[x, y, vx, vy]`) predict one step forward.
+2. **Cost matrix** — Euclidean distances between predicted positions and detection centroids.
+3. **Hungarian assignment** — `scipy.optimize.linear_sum_assignment`; assignments beyond `max_dist` are gated out.
+4. **Update** — matched tracks absorb the detection (Kalman correction + area history).
+5. **Occlusion detection** — if a matched detection's area exceeds `area_ratio × track rolling mean area`, nearby unmatched tracks are flagged `occluded=True` and a collision record is emitted.
+6. **Miss counting** — unmatched tracks increment a miss counter; tracks exceeding `max_missed` are pruned.
+7. **Spawning** — unmatched detections create new tracks.
+
+Returns `(trajectory_rows, occlusion_rows)` per frame. Occluded tracks are not pruned; Kalman prediction continues so identity is maintained at re-emergence.
+
+Key parameters: `--px-um`, `--max-dist`, `--max-missed`, `--area-ratio`.

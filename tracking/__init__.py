@@ -19,8 +19,9 @@ DIR_SCHEMA = {
         'skeletons': 'processing/skeletons/skeletons_{:04d}.npy',
         'links': 'processing/link_detectections.pkl',
         'tracks': 'processing/tracks_index.npy',
-        'init_index': 'processing/init_index.npy'
-        
+        'init_index': 'processing/init_index.npy',
+        'validation_skeletons': 'validation/skeletons/trial_{:02d}.png',
+
         }
 
 def safe_join(base: Optional[str | Path], *parts: str | Path) -> Path:
@@ -63,6 +64,10 @@ def path_bf_pointer(*args):
 @path_indexed_file
 def path_rois(*args):
     return 'rois'
+
+@path_indexed_file
+def path_validation_skeletons(*args):
+    return 'validation_skeletons'
 
 
 
