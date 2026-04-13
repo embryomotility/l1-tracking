@@ -589,11 +589,15 @@ class Tracker:
         # ------------------------------------------------------------------
         # Step 4 — update matched tracks
         # Capture pre-update mean areas for occlusion detection (step 5).
+        # Build track_id→detection map so skeleton data can be emitted in
+        # trajectory rows (step 9) without changing the return signature.
         # ------------------------------------------------------------------
         pre_update_mean_area: dict[int, float] = {
             r: self.tracks[r].mean_area for r, _ in matches
         }
+        track_id_to_det: dict[int, Detection] = {}
         for r, c in matches:
+            track_id_to_det[self.tracks[r].track_id] = detections[c]
             self.tracks[r].absorb_detection(detections[c])
 
         # ------------------------------------------------------------------
@@ -651,13 +655,17 @@ class Tracker:
         self.tracks.extend(new_tracks)
 
         # ------------------------------------------------------------------
-        # Step 9 — emit trajectory rows for all active tracks
+        # Step 9 — emit trajectory rows for all active tracks.
+        # Matched tracks carry skeleton/arc_length/tips from their detection.
+        # Kalman-only (unmatched) tracks carry empty skeleton fields.
         # ------------------------------------------------------------------
+        _empty_skel = np.empty((0, 2), dtype=np.intp)
         trajectory_rows: list[dict] = []
         for track in self.tracks:
             vel = track.kf.velocity
             speed = float(np.hypot(vel[0], vel[1]))
             pos = track.kf.position
+            det = track_id_to_det.get(track.track_id)
             trajectory_rows.append(
                 {
                     "track_id": track.track_id,
@@ -667,6 +675,9 @@ class Tracker:
                     "cy": float(pos[1]),
                     "speed": speed,
                     "occluded": track.occluded,
+                    "skeleton": det["skeleton"] if det is not None else _empty_skel,
+                    "arc_length": det["arc_length"] if det is not None else 0.0,
+                    "tips": det["tips"] if det is not None else (None, None),
                 }
             )
 

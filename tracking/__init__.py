@@ -70,4 +70,16 @@ def path_validation_skeletons(*args):
     return 'validation_skeletons'
 
 
+@path_indexed_file
+def path_masks_frame(*args: object) -> str:
+    """Return the path to the per-frame mask file at index *idx*."""
+    return 'masks'
+
+
+@path_indexed_file
+def path_labels_frame(*args: object) -> str:
+    """Return the path to the per-frame labels file at index *idx*."""
+    return 'labels'
+
+
 

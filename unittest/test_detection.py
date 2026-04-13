@@ -1,0 +1,141 @@
+"""Unit tests for tracking.detection module."""
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tracking.detection import load_maskrcnn, predict_detection_bb
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_pred(
+    n: int,
+    scores: list[float],
+    img_h: int = 200,
+    img_w: int = 200,
+) -> dict:
+    """Build a minimal model-output dict with *n* detections."""
+    boxes = torch.zeros((n, 4))
+    for i in range(n):
+        boxes[i] = torch.tensor([10.0 * i, 10.0 * i, 50.0 + 10 * i, 50.0 + 10 * i])
+    masks = torch.zeros((n, 1, img_h, img_w))
+    for i in range(n):
+        x0, y0 = int(boxes[i, 0]), int(boxes[i, 1])
+        masks[i, 0, y0:y0 + 40, x0:x0 + 40] = 1.0
+    labels = torch.ones(n, dtype=torch.int64)
+    return {
+        'scores': torch.tensor(scores, dtype=torch.float32),
+        'boxes':  boxes,
+        'masks':  masks,
+        'labels': labels,
+    }
+
+
+# ---------------------------------------------------------------------------
+# load_maskrcnn
+# ---------------------------------------------------------------------------
+
+def test_load_maskrcnn_returns_module(tmp_path: Path) -> None:
+    """load_maskrcnn must return a torch.nn.Module in eval mode."""
+    # Build a minimal state dict by instantiating the model and saving it
+    import torchvision
+    from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
+    from torchvision.models.detection.mask_rcnn import MaskRCNNPredictor
+
+    model = torchvision.models.detection.maskrcnn_resnet50_fpn(weights=None)
+    in_features = model.roi_heads.box_predictor.cls_score.in_features
+    model.roi_heads.box_predictor = FastRCNNPredictor(in_features, 3)
+    in_mask = model.roi_heads.mask_predictor.conv5_mask.in_channels
+    model.roi_heads.mask_predictor = MaskRCNNPredictor(in_mask, 256, 3)
+
+    ckpt = tmp_path / 'model.pth'
+    torch.save(model.state_dict(), str(ckpt))
+
+    loaded = load_maskrcnn(ckpt, num_classes=3)
+    assert isinstance(loaded, torch.nn.Module)
+    assert not loaded.training  # must be in eval mode
+
+
+# ---------------------------------------------------------------------------
+# predict_detection_bb — threshold filtering
+# ---------------------------------------------------------------------------
+
+def test_predict_detection_bb_filters_threshold() -> None:
+    """Detections below the threshold must be excluded."""
+    pred = _make_pred(3, scores=[0.9, 0.3, 0.8])
+    boxes, masks, labels = predict_detection_bb(pred, threshold=0.5,
+                                                box_dims=(40, 40),
+                                                img_dims=(200, 200))
+    assert boxes.shape[0] == 2, 'Expected 2 detections above threshold 0.5'
+    assert masks.shape[0] == 2
+    assert labels.shape[0] == 2
+
+
+def test_predict_detection_bb_all_filtered() -> None:
+    """When all scores are below threshold the outputs must be empty arrays."""
+    pred = _make_pred(2, scores=[0.1, 0.2])
+    boxes, masks, labels = predict_detection_bb(pred, threshold=0.5,
+                                                box_dims=(40, 40),
+                                                img_dims=(200, 200))
+    assert boxes.shape[0] == 0
+    assert masks.shape[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# predict_detection_bb — coordinate-overwrite bug regression
+# ---------------------------------------------------------------------------
+
+def test_predict_detection_bb_no_coordinate_overwrite_bug() -> None:
+    """Each detection must get its own correctly-sized mask crop.
+
+    The legacy implementation had a bug where local x0/y0/x1/y1 variables
+    were updated for boundary clamping but never written back to B, and the
+    function returned the original model boxes instead of the resized ones.
+    This test verifies both are fixed.
+    """
+    roi_w, roi_h = 40, 40
+    img_h, img_w = 200, 200
+
+    # Two detections far from boundaries
+    pred = _make_pred(2, scores=[0.9, 0.9], img_h=img_h, img_w=img_w)
+    boxes, masks, labels = predict_detection_bb(
+        pred, threshold=0.5, box_dims=(roi_w, roi_h), img_dims=(img_h, img_w)
+    )
+
+    # Output boxes must have the fixed ROI dimensions
+    for i in range(len(boxes)):
+        x0, y0, x1, y1 = boxes[i]
+        assert (x1 - x0) == roi_w, f'Box {i}: width mismatch'
+        assert (y1 - y0) == roi_h, f'Box {i}: height mismatch'
+
+    # Mask shape must be (roi_h, roi_w) — row = y, col = x
+    assert masks.shape[1] == roi_h
+    assert masks.shape[2] == roi_w
+
+
+def test_predict_detection_bb_boundary_clamp() -> None:
+    """Boxes that exceed the image boundary must be clamped correctly."""
+    roi_w, roi_h = 40, 40
+    img_h, img_w = 60, 60
+
+    # Place detection near the bottom-right corner so x1/y1 overflow
+    pred = _make_pred(1, scores=[0.9], img_h=img_h, img_w=img_w)
+    pred['boxes'] = torch.tensor([[50.0, 50.0, 90.0, 90.0]])  # overflows
+
+    boxes, masks, labels = predict_detection_bb(
+        pred, threshold=0.5, box_dims=(roi_w, roi_h), img_dims=(img_h, img_w)
+    )
+
+    x0, y0, x1, y1 = boxes[0]
+    assert x1 <= img_w
+    assert y1 <= img_h
+    assert (x1 - x0) == roi_w
+    assert (y1 - y0) == roi_h

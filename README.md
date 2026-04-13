@@ -1,6 +1,42 @@
 # l1-tracking
 Analysis pipeline for tracking of larval behavior post hatch.
 
+## Pipeline overview
+
+The full L1 analysis pipeline runs in two stages driven by `pipeline.sh`:
+
+```
+pipeline.sh -s detect_l1 -d <data_dir> -t <tag>   # Stage 1: detection
+pipeline.sh -s track_l1  -d <data_dir> -t <tag>   # Stage 2: tracking
+```
+
+**Stage 1 — Detection** (`scripts/l1_detection.py`)
+Reads the raw NDTiff brightfield grid via `<data_dir>/bf_pointer`, runs a
+trained Mask R-CNN over every time point, and writes per-frame
+`rois_{:04d}.npy`, `masks_{:04d}.npy`, and `labels_{:04d}.npy` files under
+`<data_dir>/processing/`.  The pipeline shell pre-computes a background image
+(mean of first 100 frames) into `/dev/shm/l1_background.npy` via
+`load_image_data -m l1_background` and passes it to the detector.
+
+Required INI config keys for `detect_l1`:
+
+| Key | Description |
+|-----|-------------|
+| `l1_model_path` | Path to Mask R-CNN checkpoint (`.pth`) |
+| `l1_roi_x` | ROI width in pixels (e.g. `80`) |
+| `l1_roi_y` | ROI height in pixels (e.g. `80`) |
+| `l1_detection_threshold` | Confidence threshold (e.g. `0.5`) |
+
+**Stage 2 — Tracking** (`scripts/run_l1_tracking.py`)
+Reads those per-frame files, runs the Kalman-filter multi-target tracker, and
+writes four output CSVs (`trajectories.csv`, `skeletons.csv`, `metrics.csv`,
+`occlusions.csv`) plus a validation image under `<data_dir>/processing/`.
+
+Required INI config keys for `track_l1`: `l1_max_dist`, `l1_max_missed`,
+`l1_area_ratio`, `l1_dt`, `l1_px_um`, `l1_larva_label`.
+
+---
+
 ## Modules
 
 ### `tracking/skeletonizer`
@@ -50,6 +86,21 @@ To write outputs to a specific data root:
 from tracking.skeletonizer.test import main
 main(dir_data="/path/to/data_root")
 ```
+
+### `tracking/detection`
+
+Mask R-CNN detection utilities.
+
+- **`load_maskrcnn(model_path, num_classes=3)`** — loads a Mask R-CNN
+  (ResNet-50 FPN) from a checkpoint file and returns it in eval mode on CPU.
+- **`predict_detection_bb(pred, threshold, box_dims, img_dims)`** — filters
+  model predictions by confidence, recentres each detection to a fixed
+  `(roi_x, roi_y)` window, clamps to image bounds, and crops the
+  corresponding mask. Returns `(boxes [N,4], masks [N, roi_y, roi_x], labels [N])`.
+- **`plot_boxes_on_image(boxes, image, ax, color, labels)`** — draws bounding
+  boxes on a matplotlib axes, coloured by label index.
+
+**Dependencies:** `torch`, `torchvision`, `numpy`, `matplotlib`.
 
 ### `tracking/tracker`
 
@@ -109,6 +160,43 @@ tolerance, frames), `--area-ratio` (occlusion sensitivity).
 
 **Dependencies:** `numpy`, `scipy`, `tracking.skeletonizer`.
 
+## Scripts
+
+### `scripts/l1_detection.py`
+
+Runs Mask R-CNN detection over a full NDTiff brightfield grid time series.
+Typically called by `pipeline.sh -s detect_l1`.
+
+```bash
+python scripts/l1_detection.py -m detect -d <data_dir> \
+    --model_path /path/to/model.pth --roi_x 80 --roi_y 80 \
+    [--threshold 0.5] [--background /dev/shm/l1_background.npy]
+
+python scripts/l1_detection.py -m validate -d <data_dir>   # QC plot
+
+python scripts/l1_detection.py -m parallel_detect -d <data_dir> \
+    --model_path /path/to/model.pth --roi_x 80 --roi_y 80 \
+    --job_id 0 --num_jobs 4
+```
+
+The `detect` mode reads the NDTiff grid from `<data_dir>/bf_pointer`. If
+`--background` is provided, that array is used for per-frame subtraction;
+otherwise a background is computed on-the-fly from the first 100 frames.
+Outputs are written to `<data_dir>/processing/rois/`, `.../masks/`, and
+`.../labels/`.
+
+### `scripts/run_l1_tracking.py`
+
+Tracks larvae from pre-computed per-frame segmentations. Typically called by
+`pipeline.sh -s track_l1`.
+
+```bash
+python scripts/run_l1_tracking.py -m run -d <data_dir> [options]
+python scripts/run_l1_tracking.py -m validate -d <data_dir>
+```
+
+---
+
 ## Testing
 
 Unit tests use pytest and live in `unittest/`:
@@ -116,6 +204,18 @@ Unit tests use pytest and live in `unittest/`:
 ```bash
 pytest unittest/
 ```
+
+### Detection tests
+
+`unittest/test_detection.py` covers `tracking/detection`:
+
+| Test | What it checks |
+|------|----------------|
+| `test_load_maskrcnn_returns_module` | Model loads from checkpoint and is in eval mode |
+| `test_predict_detection_bb_filters_threshold` | Predictions below threshold are excluded |
+| `test_predict_detection_bb_all_filtered` | All-filtered case returns empty arrays |
+| `test_predict_detection_bb_no_coordinate_overwrite_bug` | Output boxes have correct fixed dimensions and masks have correct shape |
+| `test_predict_detection_bb_boundary_clamp` | Boxes that overflow image bounds are clamped correctly |
 
 ### Integration test — synthetic tracking
 
