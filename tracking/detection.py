@@ -2,7 +2,8 @@
 @name: tracking.detection
 @description:
     Mask R-CNN detection utilities for L1 larva detection.  Provides model
-    loading, prediction post-processing, and bounding-box visualisation.
+    loading, prediction post-processing, bounding-box visualisation, and
+    COCO-style RLE mask encode/decode helpers.
 
 @author: Christopher Brittin
 @email: "cabrittin"+ <at>+ "gmail"+ "."+ "com"
@@ -20,17 +21,22 @@ import torch
 import torchvision
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
 from torchvision.models.detection.mask_rcnn import MaskRCNNPredictor
+from pycocotools import mask as coco_mask
 
 
 def load_maskrcnn(
     model_path: str | Path,
     num_classes: int = 3,
+    device: str | None = None,
+    rpn_pre_nms_top_n_test: int = 1000,
+    rpn_post_nms_top_n_test: int = 1000,
+    box_detections_per_img: int = 100,
 ) -> torch.nn.Module:
     """Load a Mask R-CNN model (ResNet-50 FPN backbone) from a checkpoint file.
 
     Replaces the default box and mask predictor heads to match *num_classes*,
     loads the saved state dict from *model_path*, and returns the model in
-    eval mode on CPU.
+    eval mode on the resolved device.
 
     Parameters
     ----------
@@ -39,13 +45,33 @@ def load_maskrcnn(
     num_classes : int
         Number of output classes including background (default 3:
         background + embryo + larva).
+    device : str or None
+        Target device (e.g. ``'cuda'``, ``'cpu'``).  When ``None`` (default),
+        CUDA is used if available, otherwise CPU.
+    rpn_pre_nms_top_n_test : int
+        Number of proposals to keep before NMS during inference (default 1000;
+        reduce to ~200 when few objects per frame to cut RPN overhead).
+    rpn_post_nms_top_n_test : int
+        Number of proposals to keep after NMS during inference (default 1000;
+        reduce to ~100 for sparse scenes).
+    box_detections_per_img : int
+        Maximum detections per image (default 100; reduce to ~20 for sparse
+        scenes).
 
     Returns
     -------
     torch.nn.Module
-        Mask R-CNN model in eval mode.
+        Mask R-CNN model in eval mode on *device*.
     """
-    model = torchvision.models.detection.maskrcnn_resnet50_fpn(weights=None)
+    if device is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+
+    model = torchvision.models.detection.maskrcnn_resnet50_fpn(
+        weights=None,
+        rpn_pre_nms_top_n_test=rpn_pre_nms_top_n_test,
+        rpn_post_nms_top_n_test=rpn_post_nms_top_n_test,
+        box_detections_per_img=box_detections_per_img,
+    )
 
     in_features = model.roi_heads.box_predictor.cls_score.in_features
     model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
@@ -58,8 +84,9 @@ def load_maskrcnn(
     )
 
     model.load_state_dict(
-        torch.load(str(model_path), map_location=torch.device('cpu'))
+        torch.load(str(model_path), map_location=torch.device(device))
     )
+    model.to(device)
     model.eval()
     return model
 
@@ -99,17 +126,17 @@ def predict_detection_bb(
     labels : np.ndarray, shape (N,)
         Integer class labels (uint8), or ``None`` if not present.
     """
-    scores = pred['scores'].data.numpy()
+    scores = pred['scores'].cpu().data.numpy()
     keep = scores >= threshold
 
-    boxes = pred['boxes'][keep].long().data.numpy()
+    boxes = pred['boxes'][keep].long().cpu().data.numpy()
     masks = (
-        (pred['masks'][keep] > 0.5).squeeze(1).data.numpy().astype(np.uint8)
+        (pred['masks'][keep] > 0.5).squeeze(1).cpu().data.numpy().astype(np.uint8)
         if 'masks' in pred
         else None
     )
     labels = (
-        pred['labels'][keep].data.numpy().astype(np.uint8)
+        pred['labels'][keep].cpu().data.numpy().astype(np.uint8)
         if 'labels' in pred
         else None
     )
@@ -123,19 +150,18 @@ def predict_detection_bb(
     B[:, 2] = boxes[:, 0] + roi_w    # x1
     B[:, 3] = boxes[:, 1] + roi_h    # y1
 
-    M = np.zeros((n, roi_h, roi_w), dtype=np.uint8) if masks is not None else None
+    # Vectorised boundary clamp
+    right_overflow = B[:, 2] >= img_w
+    bottom_overflow = B[:, 3] >= img_h
+    B[right_overflow, 2] = img_w
+    B[right_overflow, 0] = img_w - roi_w
+    B[bottom_overflow, 3] = img_h
+    B[bottom_overflow, 1] = img_h - roi_h
 
-    for i in range(n):
-        x0, y0, x1, y1 = B[i]
-        # Clamp to image boundaries
-        if x1 >= img_w:
-            x1 = img_w
-            x0 = img_w - roi_w
-        if y1 >= img_h:
-            y1 = img_h
-            y0 = img_h - roi_h
-        B[i] = [x0, y0, x1, y1]
-        if M is not None:
+    M = np.zeros((n, roi_h, roi_w), dtype=np.uint8) if masks is not None else None
+    if M is not None:
+        for i in range(n):
+            x0, y0, x1, y1 = B[i]
             M[i] = masks[i, y0:y1, x0:x1]
 
     return B, M, labels
@@ -192,3 +218,52 @@ def plot_boxes_on_image(
     ax.set_xticks([])
     ax.set_yticks([])
     return ax
+
+
+def encode_masks(masks: np.ndarray) -> list[dict]:
+    """Encode a stack of binary masks to COCO-style RLE dicts for JSON storage.
+
+    Each mask is converted to a Fortran-contiguous uint8 array (required by
+    pycocotools) before encoding.  The ``counts`` field is stored as a UTF-8
+    string so the result is directly JSON-serialisable.
+
+    Parameters
+    ----------
+    masks : np.ndarray, shape (N, H, W), dtype uint8
+        Binary instance masks; non-zero pixels are treated as foreground.
+
+    Returns
+    -------
+    list[dict]
+        List of N RLE dicts, each with keys ``'size'`` (``[H, W]``) and
+        ``'counts'`` (str).
+    """
+    n, h, w = masks.shape
+    # pycocotools expects (H, W, N) Fortran-contiguous uint8
+    m_hwn = np.asfortranarray(masks.transpose(1, 2, 0).astype(np.uint8))
+    rles: list[dict] = coco_mask.encode(m_hwn)
+    for rle in rles:
+        rle['counts'] = rle['counts'].decode('utf-8')
+    return rles
+
+
+def decode_masks(rles: list[dict]) -> np.ndarray:
+    """Decode a list of COCO-style RLE dicts back to a uint8 mask array.
+
+    Parameters
+    ----------
+    rles : list[dict]
+        List of RLE dicts with ``'size'`` (``[H, W]``) and ``'counts'`` (str),
+        as produced by :func:`encode_masks`.
+
+    Returns
+    -------
+    np.ndarray, shape (N, H, W), dtype uint8
+        Decoded binary instance masks.
+    """
+    decoded_rles = [
+        {'size': r['size'], 'counts': r['counts'].encode('utf-8')}
+        for r in rles
+    ]
+    arr: np.ndarray = coco_mask.decode(decoded_rles)  # (H, W, N)
+    return arr.transpose(2, 0, 1).astype(np.uint8)    # (N, H, W)

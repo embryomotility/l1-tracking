@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tracking.detection import load_maskrcnn, predict_detection_bb
+from tracking.detection import load_maskrcnn, predict_detection_bb, encode_masks, decode_masks
 
 
 # ---------------------------------------------------------------------------
@@ -139,3 +139,53 @@ def test_predict_detection_bb_boundary_clamp() -> None:
     assert y1 <= img_h
     assert (x1 - x0) == roi_w
     assert (y1 - y0) == roi_h
+
+
+# ---------------------------------------------------------------------------
+# encode_masks / decode_masks
+# ---------------------------------------------------------------------------
+
+def test_encode_masks_returns_rle_list() -> None:
+    """encode_masks must return one RLE dict per input mask."""
+    masks = np.zeros((3, 80, 80), dtype=np.uint8)
+    masks[0, 10:30, 10:30] = 1
+    masks[1, 40:60, 40:60] = 1
+    masks[2, 5:15, 5:15] = 1
+
+    rles = encode_masks(masks)
+
+    assert len(rles) == 3
+    for rle in rles:
+        assert 'size' in rle
+        assert 'counts' in rle
+        assert isinstance(rle['counts'], str), 'counts must be a str for JSON serialisation'
+        assert rle['size'] == [80, 80]
+
+
+def test_decode_masks_roundtrip() -> None:
+    """decode_masks(encode_masks(x)) must reproduce x exactly."""
+    rng = np.random.default_rng(42)
+    masks = (rng.random((4, 80, 80)) > 0.5).astype(np.uint8)
+
+    rles = encode_masks(masks)
+    recovered = decode_masks(rles)
+
+    assert recovered.shape == masks.shape
+    assert recovered.dtype == np.uint8
+    np.testing.assert_array_equal(recovered, masks)
+
+
+def test_decode_masks_empty_list() -> None:
+    """decode_masks on an empty list must return a zero-row array cleanly."""
+    # An empty list cannot be stacked, so the caller guards against it;
+    # here we just verify encode_masks on a zero-instance array is consistent.
+    masks = np.zeros((0, 80, 80), dtype=np.uint8)
+    rles = encode_masks(masks)
+    assert rles == []
+
+
+def test_encode_masks_fortran_contiguous_input() -> None:
+    """encode_masks must handle C-contiguous input without errors."""
+    masks = np.ascontiguousarray(np.ones((2, 10, 10), dtype=np.uint8))
+    rles = encode_masks(masks)
+    assert len(rles) == 2

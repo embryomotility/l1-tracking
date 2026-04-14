@@ -14,7 +14,7 @@ DIR_SCHEMA = {
         # Fixed files
         'bf_pointer': 'bf_pointer', 
         'rois': 'processing/rois/rois_{:04d}',
-        'masks': 'processing/masks/masks_{:04d}.npy',
+        'masks': 'processing/masks/masks_{:04d}.json',
         'labels': 'processing/labels/labels_{:04d}.npy',
         'skeletons': 'processing/skeletons/skeletons_{:04d}.npy',
         'links': 'processing/link_detectections.pkl',
