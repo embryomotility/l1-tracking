@@ -15,7 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment
 
-from tracking.skeletonizer import skeletonize_mask
+from tracking.skeletonizer import skeletonize_instance, skeletonize_mask
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +294,71 @@ class DetectionParser:
 
         return detections
 
+    def parse_frame_instances(
+        self,
+        instance_masks: NDArray,
+        boxes: NDArray,
+        class_labels: NDArray,
+    ) -> list[Detection]:
+        """Convert Mask R-CNN instance outputs into a list of detection dicts.
+
+        Accepts the ``(N, H, W)`` / ``(N, 4)`` / ``(N,)`` triplet written by
+        the detection pipeline rather than the 2-D segmentation-map format
+        expected by :meth:`parse_frame`.  Skeleton coordinates are returned in
+        full-frame space by offsetting per-ROI results by each box's top-left
+        corner.
+
+        Parameters
+        ----------
+        instance_masks : NDArray, shape (N, H, W)
+            Binary instance masks (uint8); non-zero pixels are foreground.
+        boxes : NDArray, shape (N, 4)
+            Bounding boxes in ``[x0, y0, x1, y1]`` pixel coordinates.
+        class_labels : NDArray, shape (N,)
+            Integer class label per instance (e.g. 1 = embryo, 2 = larva).
+
+        Returns
+        -------
+        list[Detection]
+            One dict per qualifying larval instance, in input order.
+            Empty list if no instances pass the ``larva_label`` filter.
+        """
+        detections: list[Detection] = []
+        for i in range(len(class_labels)):
+            lbl = int(class_labels[i])
+            if self.larva_label is not None and lbl != self.larva_label:
+                continue
+
+            binary = instance_masks[i]
+            rows, cols = np.where(binary)
+            if rows.size == 0:
+                continue
+
+            x0, y0 = int(boxes[i][0]), int(boxes[i][1])
+            area = int(rows.size)
+            cy = float(rows.mean()) + y0
+            cx = float(cols.mean()) + x0
+
+            coords, arc_length, tips = skeletonize_instance(binary)
+
+            offset = np.array([y0, x0], dtype=np.intp)
+            if len(coords) > 0:
+                coords = coords + offset
+            tip0, tip1 = tips
+            if tip0 is not None and tip1 is not None:
+                tips = (tip0 + offset, tip1 + offset)
+
+            detections.append({
+                'label': lbl,
+                'cx': cx,
+                'cy': cy,
+                'area': area,
+                'skeleton': coords,
+                'arc_length': arc_length,
+                'tips': tips,
+            })
+        return detections
+
 
 # ---------------------------------------------------------------------------
 # Track — single-target state container
@@ -325,6 +390,7 @@ class Track:
     track_id: int
     kf: KalmanTrack
     missed: int = 0
+    occluded_missed: int = 0
     occluded: bool = False
     area_history: deque = field(default_factory=deque)
 
@@ -388,6 +454,7 @@ class Track:
         """
         self.kf.update(detection["cx"], detection["cy"])
         self.missed = 0
+        self.occluded_missed = 0
         self.occluded = False
         self.area_history.append(detection["area"])
 
@@ -428,12 +495,13 @@ class Tracker:
     def __init__(
         self,
         max_dist: float = 50.0,
-        max_missed: int = 5,
+        max_missed: int = 15,
         area_ratio: float = 1.5,
         dt: float = 1.0,
         process_noise: float = 1.0,
         measurement_noise: float = 10.0,
         area_history_len: int = 10,
+        area_weight: float = 0.0,
     ) -> None:
         """
         Initialise the tracker with tunable hyper-parameters.
@@ -443,7 +511,10 @@ class Tracker:
         max_dist : float
             Assignment gate in pixels.
         max_missed : int
-            Track dropout tolerance (frames).
+            Consecutive missed frames before a non-occluded track is pruned.
+            Occluded tracks tolerate up to ``3 × max_missed`` consecutive
+            missed frames before pruning.  Default raised to 15 to accommodate
+            intermittent detector failures at slow frame rates (5 s/frame).
         area_ratio : float
             Occlusion area-size sensitivity.
         dt : float
@@ -454,6 +525,11 @@ class Tracker:
             Kalman measurement-noise scale.
         area_history_len : int
             Rolling area window length (frames).
+        area_weight : float
+            Weight applied to the area-similarity penalty in the assignment
+            cost matrix.  0.0 (default) disables the penalty.  Values in the
+            range 5–10 px add a soft bias against matching detections whose
+            area deviates strongly from a track's rolling mean.
         """
         self.max_dist = max_dist
         self.max_missed = max_missed
@@ -462,6 +538,7 @@ class Tracker:
         self.process_noise = process_noise
         self.measurement_noise = measurement_noise
         self.area_history_len = area_history_len
+        self.area_weight = area_weight
 
         self.tracks: list[Track] = []
         self._next_id: int = 0
@@ -570,6 +647,14 @@ class Tracker:
                             predicted[i][0] - detections[j]["cx"],
                             predicted[i][1] - detections[j]["cy"],
                         ))
+                        + (
+                            abs(1.0 - detections[j]["area"]
+                                / max(self.tracks[i].mean_area, 1.0))
+                            * self.area_weight
+                            if self.area_weight > 0.0
+                            and self.tracks[i].mean_area > 0.0
+                            else 0.0
+                        )
                         for j in range(n_d)
                     ]
                     for i in range(n_t)
@@ -638,15 +723,57 @@ class Tracker:
                     )
 
         # ------------------------------------------------------------------
-        # Step 6 — increment miss counters
+        # Step 5b — occlusion detection for large *unmatched* detections.
+        # A merged blob that was not assigned to any track (e.g. its centroid
+        # drifted beyond max_dist) should still flag nearby tracks as occluded
+        # rather than letting their miss counters climb toward pruning.
+        # ------------------------------------------------------------------
+        all_areas = [t.mean_area for t in self.tracks if t.mean_area > 0.0]
+        median_area = float(np.median(all_areas)) if all_areas else 0.0
+        for ud in unmatched_d:
+            det = detections[ud]
+            if median_area > 0.0 and det["area"] > self.area_ratio * median_area:
+                nearby_i: list[int] = [
+                    i for i, t in enumerate(self.tracks)
+                    if np.hypot(
+                        t.kf.position[0] - det["cx"],
+                        t.kf.position[1] - det["cy"],
+                    ) <= self.max_dist
+                ]
+                if len(nearby_i) >= 2:
+                    for i in nearby_i:
+                        self.tracks[i].occluded = True
+                        self.tracks[i].missed = 0
+                    occlusion_rows.append(
+                        {
+                            "frame_idx": frame_idx,
+                            "timestamp": timestamp,
+                            "track_ids": [self.tracks[i].track_id for i in nearby_i],
+                            "cx": det["cx"],
+                            "cy": det["cy"],
+                        }
+                    )
+
+        # ------------------------------------------------------------------
+        # Step 6 — increment miss counters.
+        # Occluded tracks use a separate counter with 3× the tolerance so
+        # legitimate collisions don't cause premature pruning.
         # ------------------------------------------------------------------
         for ut in unmatched_t:
-            self.tracks[ut].missed += 1
+            t = self.tracks[ut]
+            if t.occluded:
+                t.occluded_missed += 1
+            else:
+                t.missed += 1
 
         # ------------------------------------------------------------------
         # Step 7 — prune stale tracks
         # ------------------------------------------------------------------
-        self.tracks = [t for t in self.tracks if t.missed <= self.max_missed]
+        self.tracks = [
+            t for t in self.tracks
+            if t.missed <= self.max_missed
+            and t.occluded_missed <= self.max_missed * 3
+        ]
 
         # ------------------------------------------------------------------
         # Step 8 — spawn new tracks for unmatched detections

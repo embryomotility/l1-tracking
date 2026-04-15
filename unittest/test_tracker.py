@@ -407,6 +407,60 @@ def test_tracker_predicted_through_occlusion() -> None:
     print("PASS test_tracker_predicted_through_occlusion")
 
 
+def test_tracker_occluded_not_pruned_at_max_missed() -> None:
+    """Occluded tracks should survive max_missed empty frames without being pruned."""
+    tracker = Tracker(max_dist=60.0, max_missed=3, area_ratio=1.5)
+
+    # Frame 0: two tracks side by side.
+    tracker.update(0, [_make_detection(0.0, 0.0, area=50),
+                       _make_detection(40.0, 0.0, area=50)])
+
+    # Frame 1: one large merged blob — one track absorbs it; nearby unmatched
+    # track is flagged occluded by step 5.
+    tracker.update(1, [_make_detection(20.0, 0.0, area=120)])
+
+    # Confirm at least one track is occluded.
+    occluded = [t for t in tracker.tracks if t.occluded]
+    assert len(occluded) >= 1, "Expected at least one occluded track after merged blob"
+
+    # Feed max_missed + 1 empty frames.  Without the fix, occluded tracks would
+    # accumulate missed counts and be pruned.  With the fix they use a separate
+    # occluded_missed counter (3× budget) and should survive.
+    for frame in range(2, 2 + tracker.max_missed + 1):
+        tracker.update(frame, [])
+
+    assert len(tracker.tracks) >= 1, (
+        "Occluded track should not be pruned after max_missed empty frames"
+    )
+    print("PASS test_tracker_occluded_not_pruned_at_max_missed")
+
+
+def test_tracker_unmatched_large_blob_marks_tracks_occluded() -> None:
+    """An unmatched large detection should flag nearby tracks as occluded (step 5b)."""
+    tracker = Tracker(max_dist=60.0, max_missed=5, area_ratio=1.5)
+
+    # Frame 0: two tracks at the flanks.
+    tracker.update(0, [_make_detection(0.0, 0.0, area=50),
+                       _make_detection(50.0, 0.0, area=50)])
+
+    # Frame 1: three detections.  The two outer ones match the existing tracks,
+    # leaving the large central blob unmatched.  Step 5b should detect it.
+    traj, occ = tracker.update(1, [
+        _make_detection(0.0, 0.0, area=50),    # matches track A
+        _make_detection(50.0, 0.0, area=50),   # matches track B
+        _make_detection(25.0, 0.0, area=200),  # unmatched, large — step 5b
+    ])
+
+    assert len(occ) >= 1, (
+        f"Expected occlusion event from unmatched large blob, got {occ}"
+    )
+    occluded = [t for t in tracker.tracks if t.occluded]
+    assert len(occluded) >= 2, (
+        f"Expected both original tracks occluded via step 5b, got {len(occluded)}"
+    )
+    print("PASS test_tracker_unmatched_large_blob_marks_tracks_occluded")
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -434,4 +488,6 @@ if __name__ == "__main__":
     test_tracker_no_occlusion_for_normal_area()
     test_tracker_occlusion_row_keys()
     test_tracker_predicted_through_occlusion()
+    test_tracker_occluded_not_pruned_at_max_missed()
+    test_tracker_unmatched_large_blob_marks_tracks_occluded()
     print("\nAll tests passed.")

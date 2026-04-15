@@ -32,6 +32,7 @@ Usage
 import sys
 import os
 import csv
+import json
 import argparse
 from collections import defaultdict
 from inspect import getmembers, isfunction
@@ -47,7 +48,8 @@ from tqdm import tqdm
 # Allow running from the repo root without install
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tracking import path_masks_frame, path_labels_frame
+from tracking import path_masks_frame
+from tracking.detection import decode_masks
 from tracking.tracker import DetectionParser, Tracker
 from tracking.aux import (
     setup_logging,
@@ -69,8 +71,9 @@ _MET_FIELDS  = ['track_id', 'first_frame', 'last_frame', 'n_frames', 'n_frames_c
 def run(
         data_dir: str,
         max_dist: float = 50.0,
-        max_missed: int = 5,
+        max_missed: int = 15,
         area_ratio: float = 1.5,
+        area_weight: float = 0.0,
         dt: float = 5.0,
         px_um: Optional[float] = None,
         larva_label: int = 2,
@@ -88,10 +91,14 @@ def run(
         assignment.  Defaults to 50.
     max_missed : int
         Tracks with more than this many consecutive missed frames are pruned.
-        Defaults to 5.
+        Defaults to 15.
     area_ratio : float
         If a matched detection's area exceeds ``area_ratio × rolling mean area``
         a collision is inferred. Defaults to 1.5.
+    area_weight : float
+        Weight for the area-similarity penalty in the assignment cost matrix.
+        0.0 disables it (default).  Values of 5–10 add a soft bias against
+        matching detections with areas far from a track's rolling mean.
     dt : float
         Frame-to-frame time step in seconds.  Defaults to 5.0.
     px_um : float, optional
@@ -106,7 +113,7 @@ def run(
         logger = setup_logging(data_dir, 'l1-tracking')
 
     masks_dir = Path(data_dir) / 'processing' / 'masks'
-    mask_files = sorted(masks_dir.glob('masks_*.npy'))
+    mask_files = sorted(masks_dir.glob('masks_*.json'))
     n_frames = len(mask_files)
 
     if n_frames == 0:
@@ -120,6 +127,7 @@ def run(
         max_dist=max_dist,
         max_missed=max_missed,
         area_ratio=area_ratio,
+        area_weight=area_weight,
         dt=dt,
     )
 
@@ -131,10 +139,13 @@ def run(
     t0 = time.perf_counter()
 
     for frame_idx in tqdm(range(n_frames), desc='Tracking frames'):
-        mask   = np.load(path_masks_frame(frame_idx, data_dir))
-        labels = np.load(path_labels_frame(frame_idx, data_dir))
+        with open(path_masks_frame(frame_idx, data_dir)) as fh:
+            payload = json.load(fh)
+        instance_masks = decode_masks(payload['masks'])
+        boxes = np.array(payload['boxes'])
+        class_labels = np.array(payload['labels'])
 
-        detections = parser.parse_frame(mask, labels)
+        detections = parser.parse_frame_instances(instance_masks, boxes, class_labels)
         traj_rows, occ_rows = tracker.update(
             frame_idx, detections, timestamp=float(frame_idx) * dt
         )
@@ -417,14 +428,20 @@ if __name__ == '__main__':
     parser.add_argument('--max_missed',
                         dest='max_missed',
                         type=int,
-                        default=5,
-                        help='Consecutive missed frames before track is pruned (default: 5)')
+                        default=15,
+                        help='Consecutive missed frames before track is pruned (default: 15)')
 
     parser.add_argument('--area_ratio',
                         dest='area_ratio',
                         type=float,
                         default=1.5,
                         help='Occlusion area-size sensitivity (default: 1.5)')
+
+    parser.add_argument('--area_weight',
+                        dest='area_weight',
+                        type=float,
+                        default=0.0,
+                        help='Area-similarity penalty weight in assignment cost (default: 0.0, disabled)')
 
     parser.add_argument('--dt',
                         dest='dt',

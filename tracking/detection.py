@@ -261,6 +261,8 @@ def decode_masks(rles: list[dict]) -> np.ndarray:
     np.ndarray, shape (N, H, W), dtype uint8
         Decoded binary instance masks.
     """
+    if not rles:
+        return np.empty((0, 0, 0), dtype=np.uint8)
     decoded_rles = [
         {'size': r['size'], 'counts': r['counts'].encode('utf-8')}
         for r in rles

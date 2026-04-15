@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "l1-tracking"
+version = "0.1.0"
+description = "Multi-stage pipeline for tracking C. elegans L1 motility after hatching"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.17",
+    "pandas>=2.0",
+    "pillow>=10.0",
+    "torch>=2.0",
+    "torchvision>=0.15",
+    "pycocotools",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tracking*"]
+
+[tool.pytest.ini_options]
+testpaths = ["unittest"]

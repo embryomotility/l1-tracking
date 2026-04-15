@@ -14,10 +14,11 @@ image that is actually passed to the detector.  If ``--background`` is not
 supplied the background is computed on-the-fly from the first 100 frames.
 
 Usage:
-    python viewer/tracks.py -d <data_dir> [--background /path/to/bg.npy]
+    python viewer/tracks.py -d <data_dir> [--background /path/to/bg.npy] [--display-max 1800]
 """
 
 import argparse
+import csv
 import json
 import sys
 import threading
@@ -33,13 +34,14 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tracking import path_rois, path_masks_frame, path_labels_frame, path_bf_pointer
+from tracking.aux import path_trajectories
 from tracking.detection import decode_masks
 from pipemanager.imgstruct import NDTiffGrid
 
 # ---------------------------------------------------------------------------
 # Layout constants
 # ---------------------------------------------------------------------------
-DISPLAY_MAX       = 900
+DISPLAY_MAX       = 1800
 INFO_PANEL_HEIGHT = 50
 KEYMAP_HEIGHT     = 30
 
@@ -62,13 +64,17 @@ DEFAULT_COLOR = (0, 255, 255)
 # ---------------------------------------------------------------------------
 # Keybindings (hardcoded)
 # ---------------------------------------------------------------------------
-KEY_QUIT        = ord("q")
-KEY_TOGGLE_ROIS = ord("r")
-KEY_PREV_FRAME  = ord("j")
-KEY_NEXT_FRAME  = ord("k")
-KEY_TOGGLE_BG   = ord("b")
+KEY_QUIT          = ord("q")
+KEY_TOGGLE_ROIS   = ord("r")
+KEY_TOGGLE_TRACKS = ord("t")
+KEY_PREV_FRAME    = ord("j")
+KEY_NEXT_FRAME    = ord("k")
+KEY_TOGGLE_BG     = ord("b")
 
-KEYMAP_LABEL = "j/k: prev/next  r: ROIs  b: bg-sub  q: quit"
+KEYMAP_LABEL = "j/k: prev/next  r: ROIs  t: tracks  b: bg-sub  q: quit"
+
+# Number of past frames drawn as a track trail.
+_TRAIL_LEN = 50
 
 # Number of frames averaged to compute background on-the-fly.
 _NUM_BG_FRAMES = 100
@@ -279,6 +285,115 @@ def _load_detections(
     return boxes, masks, labels
 
 # ---------------------------------------------------------------------------
+# Track helpers
+# ---------------------------------------------------------------------------
+
+def _track_color(track_id: int) -> tuple[int, int, int]:
+    """Return a stable BGR color for *track_id* via evenly-spaced HSV hues.
+
+    Parameters
+    ----------
+    track_id : int
+        Track identifier.
+
+    Returns
+    -------
+    tuple[int, int, int]
+        BGR color suitable for cv2 drawing functions.
+    """
+    hue = int((track_id * 47) % 180)
+    hsv = np.array([[[hue, 220, 200]]], dtype=np.uint8)
+    bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0]
+    return (int(bgr[0]), int(bgr[1]), int(bgr[2]))
+
+
+def _load_tracks(
+    data_dir: str,
+) -> tuple[dict[int, list[tuple[int, float, float]]], dict[int, list[tuple[int, float, float]]]]:
+    """Load trajectories.csv into per-frame and per-track lookup dicts.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+
+    Returns
+    -------
+    by_frame : dict[int, list[tuple[int, float, float]]]
+        Maps ``frame_idx`` → ``[(track_id, cx, cy), ...]``.
+    by_track : dict[int, list[tuple[int, float, float]]]
+        Maps ``track_id`` → ``[(frame_idx, cx, cy), ...]`` sorted by frame.
+        Empty dicts are returned when no trajectories file is found.
+    """
+    traj_path = path_trajectories(data_dir)
+    if not Path(traj_path).exists():
+        return {}, {}
+    by_frame: dict[int, list[tuple[int, float, float]]] = {}
+    by_track: dict[int, list[tuple[int, float, float]]] = {}
+    with open(traj_path, newline='') as fh:
+        for row in csv.DictReader(fh):
+            fidx = int(row['frame_idx'])
+            tid  = int(row['track_id'])
+            cx   = float(row['cx'])
+            cy   = float(row['cy'])
+            by_frame.setdefault(fidx, []).append((tid, cx, cy))
+            by_track.setdefault(tid,  []).append((fidx, cx, cy))
+    return by_frame, by_track
+
+
+def _draw_tracks(
+    bgr: np.ndarray,
+    frame_idx: int,
+    by_frame: dict[int, list[tuple[int, float, float]]],
+    by_track: dict[int, list[tuple[int, float, float]]],
+    scale: float,
+    trail_len: int = _TRAIL_LEN,
+) -> np.ndarray:
+    """Draw track trails and current-position markers on *bgr*.
+
+    For each track active at *frame_idx* a polyline of its last *trail_len*
+    positions is drawn, followed by a filled circle at the current centroid
+    and a text label with the track ID.
+
+    Parameters
+    ----------
+    bgr : np.ndarray
+        BGR display image (already scaled for display).
+    frame_idx : int
+        Current frame index.
+    by_frame : dict
+        ``frame_idx`` → ``[(track_id, cx, cy), ...]``.
+    by_track : dict
+        ``track_id`` → ``[(frame_idx, cx, cy), ...]``.
+    scale : float
+        Scale factor converting original image coordinates to display pixels.
+    trail_len : int
+        Number of past frames included in the trail (default ``_TRAIL_LEN``).
+
+    Returns
+    -------
+    np.ndarray
+        BGR image with track overlay drawn in-place on a copy.
+    """
+    result = bgr.copy()
+    for tid, cx, cy in by_frame.get(frame_idx, []):
+        color   = _track_color(tid)
+        history = [
+            (int(x * scale), int(y * scale))
+            for f, x, y in by_track.get(tid, [])
+            if frame_idx - trail_len <= f <= frame_idx
+        ]
+        if len(history) >= 2:
+            pts = np.array(history, dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(result, [pts], False, color, 1, cv2.LINE_AA)
+        cx_d, cy_d = int(cx * scale), int(cy * scale)
+        cv2.circle(result, (cx_d, cy_d), 4, color, -1, cv2.LINE_AA)
+        cv2.putText(result, str(tid), (cx_d + 6, cy_d - 6),
+                    FONT, FONT_SCALE, color, FONT_THICKNESS, cv2.LINE_AA)
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Image helpers
 # ---------------------------------------------------------------------------
 
@@ -318,12 +433,11 @@ def _scale_to_fit(img: np.ndarray, max_dim: int) -> tuple[np.ndarray, float]:
         ``scale_factor`` is 1.0 when the image already fits.
     """
     h, w = img.shape[:2]
-    scale = min(max_dim / h, max_dim / w, 1.0)
-    if scale < 1.0:
+    scale = min(max_dim / h, max_dim / w)
+    if scale != 1.0:
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
         img = cv2.resize(img, (int(w * scale), int(h * scale)),
-                         interpolation=cv2.INTER_AREA)
-    else:
-        scale = 1.0
+                         interpolation=interp)
     return img, scale
 
 
@@ -397,6 +511,8 @@ def _make_info_panel(
     show_rois: bool,
     n_dets: Optional[int],
     show_bg: bool,
+    show_tracks: bool = False,
+    n_tracks: Optional[int] = None,
 ) -> np.ndarray:
     """Build the top status panel.
 
@@ -413,9 +529,13 @@ def _make_info_panel(
     show_rois : bool
         Whether the ROI overlay is active.
     n_dets : int or None
-        Number of detections loaded for this frame, or ``None`` if unknown.
+        Number of detections on this frame, or ``None`` if unavailable.
     show_bg : bool
-        Whether the background-subtracted (detector input) image is shown.
+        Whether the background-subtracted image is shown.
+    show_tracks : bool
+        Whether the track overlay is active.
+    n_tracks : int or None
+        Number of active tracks on this frame, or ``None`` if unavailable.
 
     Returns
     -------
@@ -426,15 +546,20 @@ def _make_info_panel(
     h, w  = img_shape
     bg_tag = "  [BG-SUB]" if show_bg else ""
     line1  = f"Frame: {frame_idx}/{n_frames - 1}  |  Image: {w}x{h}{bg_tag}"
-    line2  = f"Detections: {'ON' if show_rois else 'OFF'}"
+
+    roi_tag = f"ROIs: {'ON' if show_rois else 'OFF'}"
     if n_dets is not None:
-        line2 += f"  ({n_dets} found)"
+        roi_tag += f" ({n_dets})"
+    trk_tag = f"Tracks: {'ON' if show_tracks else 'OFF'}"
+    if n_tracks is not None:
+        trk_tag += f" ({n_tracks})"
+    line2 = f"{roi_tag}  |  {trk_tag}"
+
     cv2.putText(panel, line1, (8, 17), FONT, FONT_SCALE,
                 (0, 200, 255) if show_bg else COLOR_TEXT,
                 FONT_THICKNESS, cv2.LINE_AA)
     cv2.putText(panel, line2, (8, 38), FONT, FONT_SCALE,
-                (0, 220, 0) if show_rois else COLOR_TEXT,
-                FONT_THICKNESS, cv2.LINE_AA)
+                COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
     return panel
 
 
@@ -467,7 +592,11 @@ def render_frame(
     boxes: Optional[np.ndarray],
     masks: Optional[np.ndarray],
     labels: Optional[np.ndarray],
+    show_tracks: bool = False,
+    by_frame: Optional[dict] = None,
+    by_track: Optional[dict] = None,
     show_bg: bool = False,
+    display_max: int = DISPLAY_MAX,
 ) -> np.ndarray:
     """Compose the full display canvas for one frame.
 
@@ -492,6 +621,12 @@ def render_frame(
         Segmentation masks for this frame.
     labels : np.ndarray or None
         Class labels for this frame.
+    show_tracks : bool
+        Whether to draw the track overlay.
+    by_frame : dict or None
+        Per-frame track lookup from ``_load_tracks``.
+    by_track : dict or None
+        Per-track position history from ``_load_tracks``.
     show_bg : bool
         Whether *frame* is the background-subtracted detector input.
 
@@ -502,18 +637,24 @@ def render_frame(
     """
     gray           = _normalize_frame(frame)
     bgr_full       = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-    bgr_scaled, _  = _scale_to_fit(bgr_full, DISPLAY_MAX)
+    bgr_scaled, _  = _scale_to_fit(bgr_full, display_max)
 
     if show_rois and boxes is not None and len(boxes) > 0:
         frame_panel = _draw_detections(bgr_scaled, boxes, masks, labels, scale)
     else:
         frame_panel = bgr_scaled
 
-    width  = frame_panel.shape[1]
-    n_dets = len(boxes) if boxes is not None else None
+    if show_tracks and by_frame is not None:
+        frame_panel = _draw_tracks(frame_panel, frame_idx, by_frame,
+                                   by_track or {}, scale)
+
+    width    = frame_panel.shape[1]
+    n_dets   = len(boxes) if boxes is not None else None
+    n_tracks = len(by_frame.get(frame_idx, [])) if by_frame is not None else None
 
     info_panel   = _make_info_panel(width, frame_idx, n_frames, img_shape,
-                                    show_rois, n_dets, show_bg)
+                                    show_rois, n_dets, show_bg,
+                                    show_tracks=show_tracks, n_tracks=n_tracks)
     keymap_panel = _make_keymap_panel(width)
 
     return np.concatenate([info_panel, frame_panel, keymap_panel], axis=0)
@@ -556,6 +697,17 @@ def main() -> None:
         help="Root data directory (must contain a bf_pointer file or symlink)",
     )
     parser.add_argument(
+        "--display-max",
+        dest="display_max",
+        type=int,
+        default=DISPLAY_MAX,
+        help=(
+            "Maximum pixel dimension for the display window "
+            f"(default: {DISPLAY_MAX}).  Images smaller than this are "
+            "upscaled; larger images are downscaled."
+        ),
+    )
+    parser.add_argument(
         "--background",
         dest="background",
         default=None,
@@ -593,13 +745,23 @@ def main() -> None:
     img_shape = reader.img_shape
     print(f"  n_frames={n_frames}  shape={img_shape}")
 
+    display_max = args.display_max
+
     # Pre-compute stable display scale from frame 0 so the window never resizes.
     first_frame = reader.get_frame(0)
-    _, scale    = _scale_to_fit(_normalize_frame(first_frame), DISPLAY_MAX)
+    _, scale    = _scale_to_fit(_normalize_frame(first_frame), display_max)
 
-    frame_idx = 0
-    show_rois = True
-    show_bg   = False
+    # Load tracks once at startup (empty dicts if trajectories.csv is absent).
+    by_frame, by_track = _load_tracks(data_dir)
+    if by_frame:
+        print(f"  Loaded trajectories: {len(by_track)} tracks across {len(by_frame)} frames")
+    else:
+        print("  No trajectories.csv found — track overlay unavailable")
+
+    frame_idx   = 0
+    show_rois   = True
+    show_tracks = False
+    show_bg     = False
     boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
     cv2.namedWindow("tracks_viewer", cv2.WINDOW_AUTOSIZE)
@@ -610,7 +772,11 @@ def main() -> None:
             active_reader.get_frame(frame_idx),
             scale, frame_idx, n_frames, img_shape,
             show_rois, boxes, masks, labels,
+            show_tracks=show_tracks,
+            by_frame=by_frame,
+            by_track=by_track,
             show_bg=show_bg,
+            display_max=display_max,
         )
         cv2.imshow("tracks_viewer", canvas)
 
@@ -620,6 +786,8 @@ def main() -> None:
             break
         elif key == KEY_TOGGLE_ROIS:
             show_rois = not show_rois
+        elif key == KEY_TOGGLE_TRACKS:
+            show_tracks = not show_tracks
         elif key == KEY_TOGGLE_BG:
             show_bg = not show_bg
         elif key == KEY_NEXT_FRAME:
