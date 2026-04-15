@@ -43,6 +43,7 @@ from typing import Optional
 import logging
 import threading
 import queue
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -61,7 +62,7 @@ from tracking.detection import load_maskrcnn, predict_detection_bb, plot_boxes_o
 from pipemanager.imgstruct import NDTiffGrid
 
 
-_NUM_CLASSES = 2       # background + larva
+_NUM_CLASSES = 3       # background + embryo + larva
 _NUM_BG_FRAMES = 100   # default frames averaged for background
 
 
@@ -186,25 +187,35 @@ def _loader_worker(
         grid: NDTiffGrid,
         indices: list,
         q: queue.Queue,
+        num_threads: int = 4,
 ) -> None:
-    """Load frames from *grid* in order and push ``(idx, tensor)`` pairs to *q*.
+    """Load frames from *grid* concurrently and push ``(idx, tensor)`` pairs to *q*.
 
-    Runs in a background thread to overlap disk I/O with inference on the main
-    thread.  Pushes ``None`` as a sentinel after all frames have been enqueued.
+    Uses a ``ThreadPoolExecutor`` to issue multiple tile reads in parallel,
+    overlapping network round-trips across frames.  Frames are enqueued as
+    soon as they finish loading (out-of-order delivery is fine because
+    detection and saving are per-frame independent).  Pushes ``None`` as a
+    sentinel after all frames have been enqueued.
 
     Parameters
     ----------
     grid : NDTiffGrid
         Loaded image grid; ``grid[i]`` triggers the disk read and tile stitch.
     indices : list[int]
-        Frame indices to load, in the desired processing order.
+        Frame indices to load.
     q : queue.Queue
         Bounded queue shared with the inference thread.  ``maxsize`` controls
         how many pre-loaded tensors can be buffered before the loader blocks.
+    num_threads : int
+        Number of concurrent loader threads (default 4).
     """
-    for i in indices:
-        tensor = _to_tensor(grid[i])
-        q.put((i, tensor))
+    def _load(i: int):
+        return i, _to_tensor(grid[i])
+
+    with ThreadPoolExecutor(max_workers=num_threads) as executor:
+        futures = {executor.submit(_load, i): i for i in indices}
+        for future in as_completed(futures):
+            q.put(future.result())
     q.put(None)  # sentinel — signals the consumer that loading is complete
 
 
@@ -215,6 +226,7 @@ def detect(
         roi_y: int,
         threshold: float = 0.5,
         background: Optional[str] = None,
+        load_threads: int = 4,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Run Mask R-CNN detection over all frames and save per-frame results.
@@ -244,6 +256,10 @@ def detect(
         Detection confidence threshold (default 0.5).
     background : str, optional
         Path to a pre-computed background ``.npy`` file.
+    load_threads : int
+        Number of concurrent frame loader threads (default 4).  Increase to
+        better utilise available network bandwidth when reading from a remote
+        drive.
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
@@ -273,10 +289,10 @@ def detect(
     box_dims = (roi_x, roi_y)
     img_dims = grid.array_shape()
 
-    load_q: queue.Queue = queue.Queue(maxsize=16)
+    load_q: queue.Queue = queue.Queue(maxsize=load_threads * 8)
     loader = threading.Thread(
         target=_loader_worker,
-        args=(grid, list(range(n_frames)), load_q),
+        args=(grid, list(range(n_frames)), load_q, load_threads),
         daemon=True,
     )
     loader.start()
@@ -358,6 +374,7 @@ def parallel_detect(
         background: Optional[str] = None,
         job_id: int = 0,
         num_jobs: int = 1,
+        load_threads: int = 4,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Run detection on a chunk of frames identified by *job_id* / *num_jobs*.
@@ -384,6 +401,8 @@ def parallel_detect(
         0-indexed chunk index (default 0).
     num_jobs : int
         Total number of chunks (default 1).
+    load_threads : int
+        Number of concurrent frame loader threads (default 4).
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
@@ -418,10 +437,10 @@ def parallel_detect(
     box_dims = (roi_x, roi_y)
     img_dims = grid.array_shape()
 
-    load_q: queue.Queue = queue.Queue(maxsize=16)
+    load_q: queue.Queue = queue.Queue(maxsize=load_threads * 8)
     loader = threading.Thread(
         target=_loader_worker,
-        args=(grid, chunk, load_q),
+        args=(grid, chunk, load_q, load_threads),
         daemon=True,
     )
     loader.start()
@@ -521,6 +540,13 @@ if __name__ == '__main__':
                         default=1,
                         required=False,
                         help='Total chunks for parallel_detect (default: 1)')
+
+    parser.add_argument('--load_threads',
+                        dest='load_threads',
+                        type=int,
+                        default=4,
+                        required=False,
+                        help='Number of parallel frame loader threads (default: 4)')
 
     args = parser.parse_args()
     MODES[args.mode](**vars(args))
