@@ -49,8 +49,48 @@ def path_rois(dataset_dir: Path) -> Path:
     return fout
 
 
+def path_rois_frame(idx: int, dataset_dir: Path) -> Path:
+    """Return the path to the per-frame ROI file at index *idx*.
+
+    Parameters
+    ----------
+    idx : int
+        Frame index.
+    dataset_dir : Path
+        Root data directory.
+
+    Returns
+    -------
+    Path
+        ``<dataset_dir>/processing/rois/rois_{idx:04d}.npy``
+    """
+    fout = Path(dataset_dir) / 'processing' / 'rois' / f'rois_{idx:04d}.npy'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
 def path_masks(dataset_dir: Path) -> Path:
     fout = Path(dataset_dir) / 'processing' / 'masks.npy'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
+def path_masks_frame(idx: int, dataset_dir: Path) -> Path:
+    """Return the path to the per-frame mask JSON file at index *idx*.
+
+    Parameters
+    ----------
+    idx : int
+        Frame index.
+    dataset_dir : Path
+        Root data directory.
+
+    Returns
+    -------
+    Path
+        ``<dataset_dir>/processing/masks/masks_{idx:04d}.json``
+    """
+    fout = Path(dataset_dir) / 'processing' / 'masks' / f'masks_{idx:04d}.json'
     fout.parent.mkdir(parents=True, exist_ok=True)
     return fout
 

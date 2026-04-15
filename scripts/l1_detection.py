@@ -98,9 +98,13 @@ def _load_background(
         bg = np.load(background)
         logger.info(f'Loaded background from {background}')
         return bg.astype(np.float32)
-    n = min(n_frames, grid.sequence_size())
-    logger.info(f'Computing background from first {n} frames ...')
-    stack = np.stack([grid._get_raw(i) for i in range(n)], axis=0)
+    total = grid.sequence_size()
+    start = total - total // 3
+    pool = list(range(start, total))
+    n = min(n_frames, len(pool))
+    indices = sorted(np.random.choice(pool, size=n, replace=False).tolist())
+    logger.info(f'Computing background from {n} frames sampled from last third ({start}–{total - 1}) ...')
+    stack = np.stack([grid._get_raw(i) for i in indices], axis=0)
     return stack.mean(axis=0).astype(np.float32)
 
 
