@@ -48,6 +48,7 @@ from tqdm import tqdm
 # Allow running from the repo root without install
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tracking import path_larval_masks
 from tracking.tracker import DetectionParser, Tracker
 from tracking.aux import (
     setup_logging,
@@ -73,7 +74,7 @@ def run(
         area_ratio: float = 1.5,
         dt: float = 5.0,
         px_um: Optional[float] = None,
-        larva_label: int = 2,
+        larva_label: int = 1,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Run L1 tracking and save trajectories, skeletons, metrics, and occlusions.
@@ -98,14 +99,15 @@ def run(
         Pixels-per-micron conversion factor.  When given, speeds and distances
         in metrics.csv are reported in µm/s and µm respectively.
     larva_label : int
-        Label value identifying larvae in the labels arrays.  Defaults to 2.
+        Label value identifying larvae in the labels arrays.  Defaults to 1
+        (larva detector output).
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
     if logger is None:
         logger = setup_logging(data_dir, 'l1-tracking')
 
-    masks_dir = Path(data_dir) / 'processing' / 'masks'
+    masks_dir = path_larval_masks(0, data_dir).parent
     mask_files = sorted(masks_dir.glob('masks_*.json'))
     n_frames = len(mask_files)
 
@@ -441,8 +443,8 @@ if __name__ == '__main__':
     parser.add_argument('--larva_label',
                         dest='larva_label',
                         type=int,
-                        default=2,
-                        help='Label value identifying larvae in segmentation arrays (default: 2)')
+                        default=1,
+                        help='Label value identifying larvae in segmentation arrays (default: 1)')
 
     args = parser.parse_args()
     MODES[args.mode](**vars(args))

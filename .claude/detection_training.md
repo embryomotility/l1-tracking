@@ -94,10 +94,89 @@ Model weights saved to:
 
 ---
 
+## Inference — `scripts/l1_detection.py`
+
+Runs trained detectors on a full acquisition.  Requires `--detector embryo|larva`
+(now mandatory).  Inference uses **raw BF frames** — no background subtraction —
+to match training conditions.  Outputs go to detector-specific subdirectories:
+
+```
+<data_dir>/processing/embryo/{rois,masks,labels}/
+<data_dir>/processing/larval/{rois,masks,labels}/
+```
+
+### Modes
+
+| Mode | Description |
+|------|-------------|
+| `detect` | Run over all frames (threaded loader + saver) |
+| `validate` | Plot predicted boxes on 4 random frames for visual QC |
+| `parallel_detect` | Process a chunk of frames (`--job_id` / `--num_jobs`) |
+
+### Usage
+
+```bash
+source ~/.venv/embryomotility/bin/activate
+
+# Embryo detector — num_classes=3 (background + unhatched + hatching)
+python scripts/l1_detection.py -m detect \
+    -d <data_dir> \
+    --detector embryo \
+    --model_path /mnt/data/embryomotility/training/embryo_maskrcnn/model/model_weights.pth
+
+# Larva detector — num_classes=2 (background + free larva)
+python scripts/l1_detection.py -m detect \
+    -d <data_dir> \
+    --detector larva \
+    --model_path /mnt/data/embryomotility/training/larva_maskrcnn/model/model_weights.pth
+
+# Visual QC (requires detect to have been run first)
+python scripts/l1_detection.py -m validate -d <data_dir> --detector embryo
+python scripts/l1_detection.py -m validate -d <data_dir> --detector larva
+
+# Parallel (e.g. 4 jobs)
+python scripts/l1_detection.py -m parallel_detect \
+    -d <data_dir> --detector larva \
+    --model_path <path> --job_id 0 --num_jobs 4
+```
+
+Optional flags: `--roi_x` (default 80), `--roi_y` (default 80), `--threshold` (default 0.5).
+
+---
+
+## Tracking — `scripts/run_l1_tracking.py`
+
+Only larval detections feed into tracking (embryos are stationary). The script
+reads from `processing/larval/masks/` (via `path_larval_masks`) and uses
+`larva_label=1` matching the larva detector's output.
+
+```bash
+source ~/.venv/embryomotility/bin/activate
+
+python scripts/run_l1_tracking.py -m run -d <data_dir>
+
+# Optional overrides
+python scripts/run_l1_tracking.py -m run -d <data_dir> \
+    --max_dist 50 --max_missed 5 --area_ratio 1.5 --dt 5.0
+
+# Regenerate validation plot only
+python scripts/run_l1_tracking.py -m validate -d <data_dir>
+```
+
+Outputs written to `<data_dir>/processing/`:
+- `trajectories.csv` — centroid, speed, occluded flag per track per frame
+- `skeletons.csv` — skeleton point coordinates per track per frame
+- `metrics.csv` — per-track summary (non-occluded frames only)
+- `occlusions.csv` — collision events with frame index and involved track IDs
+
+---
+
 ## Key files
 
 | File | Purpose |
 |------|---------|
+| `scripts/l1_detection.py` | Inference: run detectors on a full acquisition |
+| `scripts/run_l1_tracking.py` | Track larvae from `processing/larval/masks/`; write CSVs |
 | `scripts/prepare_training_json.py` | Assemble train/test splits from per-frame JSONs |
 | `scripts/objectdetector_maskrcnn.py` | Train / evaluate Mask R-CNN |
 | `training/embryo_maskrcnn.ini` | Embryo detector config & paths |
