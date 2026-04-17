@@ -15,7 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment
 
-from tracking.skeletonizer import skeletonize_mask
+from tracking.skeletonizer import skeletonize_mask, skeletonize_instance
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +290,81 @@ class DetectionParser:
                 'skeleton': skel['coords'],
                 'arc_length': skel['arc_length'],
                 'tips': skel['tips'],
+            })
+
+        return detections
+
+    def parse_frame_json(self, payload: dict) -> list[Detection]:
+        """Convert a JSON mask payload into a list of detection dicts.
+
+        Accepts the per-ROI JSON format written by the detection pipeline,
+        where each instance has an RLE-encoded 80×80 binary mask and a
+        full-frame bounding box. Centroids and skeleton coordinates are
+        returned in full-frame pixel coordinates.
+
+        Parameters
+        ----------
+        payload : dict
+            JSON payload with keys:
+
+            - ``'masks'``  : list of RLE dicts (``{'size': [H, W], 'counts': str}``)
+            - ``'labels'`` : list of int class labels, one per instance
+            - ``'boxes'``  : list of ``[x1, y1, x2, y2]`` bounding boxes in
+              full-frame pixel coordinates, one per instance
+
+        Returns
+        -------
+        list[Detection]
+            One dict per detected larval instance, in input order.
+            Empty list if no qualifying instances are found or payload is empty.
+        """
+        from tracking.detection import decode_masks  # avoid circular import at module level
+
+        rles = payload.get('masks', [])
+        class_labels = payload.get('labels', [])
+        boxes = payload.get('boxes', [])
+
+        if not rles:
+            return []
+
+        # masks shape: (H, W, N) — uint8 binary per-instance masks
+        masks_hwn: NDArray = decode_masks(rles)
+
+        detections: list[Detection] = []
+        for i, cls_label in enumerate(class_labels):
+            if self.larva_label is not None and cls_label != self.larva_label:
+                continue
+
+            binary_mask: NDArray = masks_hwn[:, :, i]  # (H, W)
+            box = boxes[i]  # [x1, y1, x2, y2]
+            x1, y1 = int(box[0]), int(box[1])
+
+            instance_pixels = np.argwhere(binary_mask > 0)
+            if instance_pixels.size == 0:
+                continue
+
+            area = int(instance_pixels.shape[0])
+            # Convert from ROI-relative to full-frame coordinates
+            cy = float(instance_pixels[:, 0].mean()) + y1
+            cx = float(instance_pixels[:, 1].mean()) + x1
+
+            coords, arc_length, tips = skeletonize_instance(binary_mask)
+
+            # Offset skeleton coords from ROI to full-frame
+            if coords.shape[0] > 0:
+                coords = coords + np.array([y1, x1], dtype=np.intp)
+            if tips[0] is not None:
+                tips = (tips[0] + np.array([y1, x1], dtype=np.intp),
+                        tips[1] + np.array([y1, x1], dtype=np.intp))
+
+            detections.append({
+                'label': int(cls_label),
+                'cx': cx,
+                'cy': cy,
+                'area': area,
+                'skeleton': coords,
+                'arc_length': arc_length,
+                'tips': tips,
             })
 
         return detections

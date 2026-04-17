@@ -10,9 +10,9 @@ LOG_FMT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 
 
 DIR_SCHEMA = {
-        
+
         # Fixed files
-        'bf_pointer': 'bf_pointer', 
+        'bf_pointer': 'bf_pointer',
         'rois': 'processing/rois/rois_{:04d}.npy',
         'masks': 'processing/masks/masks_{:04d}.json',
         'labels': 'processing/labels/labels_{:04d}.npy',
@@ -21,6 +21,16 @@ DIR_SCHEMA = {
         'tracks': 'processing/tracks_index.npy',
         'init_index': 'processing/init_index.npy',
         'validation_skeletons': 'validation/skeletons/trial_{:02d}.png',
+
+        # Annotation tool outputs (separate detector training data)
+        'flagged_frames':  'processing/flagged_frames.json',
+        'embryo_hatch_frames': 'processing/embryo/hatch_frames.json',
+        'embryo_rois':     'processing/embryo/rois/rois_{:04d}.npy',
+        'embryo_masks':    'processing/embryo/masks/masks_{:04d}.json',
+        'embryo_labels':   'processing/embryo/labels/labels_{:04d}.npy',
+        'larval_rois':     'processing/larval/rois/rois_{:04d}.npy',
+        'larval_masks':    'processing/larval/masks/masks_{:04d}.json',
+        'larval_labels':   'processing/larval/labels/labels_{:04d}.npy',
 
         }
 
@@ -80,6 +90,54 @@ def path_masks_frame(*args: object) -> str:
 def path_labels_frame(*args: object) -> str:
     """Return the path to the per-frame labels file at index *idx*."""
     return 'labels'
+
+
+@path_file
+def path_flagged_frames(*args: object) -> str:
+    """Return the path to the flagged frames JSON file."""
+    return 'flagged_frames'
+
+
+@path_file
+def path_embryo_hatch_frames(*args: object) -> str:
+    """Return the path to the embryo hatch-frame summary JSON file."""
+    return 'embryo_hatch_frames'
+
+
+@path_indexed_file
+def path_embryo_rois(*args: object) -> str:
+    """Return the path to the per-frame embryo ROI bounding boxes at index *idx*."""
+    return 'embryo_rois'
+
+
+@path_indexed_file
+def path_embryo_masks(*args: object) -> str:
+    """Return the path to the per-frame embryo mask file at index *idx*."""
+    return 'embryo_masks'
+
+
+@path_indexed_file
+def path_embryo_labels(*args: object) -> str:
+    """Return the path to the per-frame embryo labels file at index *idx*."""
+    return 'embryo_labels'
+
+
+@path_indexed_file
+def path_larval_rois(*args: object) -> str:
+    """Return the path to the per-frame larval ROI bounding boxes at index *idx*."""
+    return 'larval_rois'
+
+
+@path_indexed_file
+def path_larval_masks(*args: object) -> str:
+    """Return the path to the per-frame larval mask file at index *idx*."""
+    return 'larval_masks'
+
+
+@path_indexed_file
+def path_larval_labels(*args: object) -> str:
+    """Return the path to the per-frame larval labels file at index *idx*."""
+    return 'larval_labels'
 
 
 

@@ -61,7 +61,7 @@ from tracking.detection import load_maskrcnn, predict_detection_bb, plot_boxes_o
 from pipemanager.imgstruct import NDTiffGrid
 
 
-_NUM_CLASSES = 2       # background + larva
+_NUM_CLASSES = 3       # background + embryo + larva
 _NUM_BG_FRAMES = 100   # default frames averaged for background
 
 

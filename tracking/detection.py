@@ -247,6 +247,92 @@ def encode_masks(masks: np.ndarray) -> list[dict]:
     return rles
 
 
+def tighten_boxes(
+    boxes: np.ndarray,
+    masks: np.ndarray,
+) -> np.ndarray:
+    """Replace loose ROI boxes with tight bounding boxes derived from mask extents.
+
+    For each detection, finds the row/column extent of non-zero pixels in the
+    corresponding mask and translates those extents from mask-relative coordinates
+    to full-image coordinates using the original box origin.  Falls back to the
+    original box when the mask is empty.
+
+    Parameters
+    ----------
+    boxes : np.ndarray, shape (N, 4)
+        Original bounding boxes ``[x1, y1, x2, y2]`` in image coordinates.
+    masks : np.ndarray, shape (N, H, W), dtype uint8
+        Binary segmentation masks cropped to each ROI.  Each mask's spatial
+        extent must match the corresponding box dimensions.
+
+    Returns
+    -------
+    np.ndarray, shape (N, 4), dtype int32
+        Tight bounding boxes ``[x1, y1, x2, y2]`` derived from mask extents.
+    """
+    tight = boxes.copy().astype(np.int32)
+    for i in range(len(boxes)):
+        mask = masks[i]
+        rows = np.any(mask, axis=1)
+        cols = np.any(mask, axis=0)
+        if not rows.any():
+            continue  # empty mask — keep original box
+        rmin, rmax = int(np.where(rows)[0][0]),  int(np.where(rows)[0][-1])
+        cmin, cmax = int(np.where(cols)[0][0]),  int(np.where(cols)[0][-1])
+        x1, y1 = int(boxes[i, 0]), int(boxes[i, 1])
+        tight[i] = [x1 + cmin, y1 + rmin, x1 + cmax + 1, y1 + rmax + 1]
+    return tight
+
+
+def encode_masks_list(masks: list[np.ndarray]) -> list[dict]:
+    """Encode a list of variable-size binary masks to COCO-style RLE dicts.
+
+    Unlike :func:`encode_masks`, masks in *masks* may each have a different
+    shape.  Each is encoded individually so its ``'size'`` field reflects its
+    own ``(H, W)``.
+
+    Parameters
+    ----------
+    masks : list of np.ndarray, each shape (H_i, W_i), dtype uint8
+        Per-instance binary masks; non-zero pixels are foreground.
+
+    Returns
+    -------
+    list[dict]
+        List of RLE dicts, each with keys ``'size'`` and ``'counts'`` (str).
+    """
+    rles = []
+    for m in masks:
+        rle = coco_mask.encode(np.asfortranarray(m.astype(np.uint8)))
+        rle['counts'] = rle['counts'].decode('utf-8')
+        rles.append(rle)
+    return rles
+
+
+def decode_masks_list(rles: list[dict]) -> list[np.ndarray]:
+    """Decode a list of COCO-style RLE dicts to variable-size binary masks.
+
+    Each RLE is decoded individually, so the returned masks may differ in shape.
+
+    Parameters
+    ----------
+    rles : list[dict]
+        List of RLE dicts with ``'size'`` and ``'counts'`` (str), as produced
+        by :func:`encode_masks_list`.
+
+    Returns
+    -------
+    list of np.ndarray, each shape (H_i, W_i), dtype uint8
+        Decoded binary instance masks.
+    """
+    masks = []
+    for r in rles:
+        rle = {'size': r['size'], 'counts': r['counts'].encode('utf-8')}
+        masks.append(coco_mask.decode(rle).astype(np.uint8))
+    return masks
+
+
 def decode_masks(rles: list[dict]) -> np.ndarray:
     """Decode a list of COCO-style RLE dicts back to a uint8 mask array.
 

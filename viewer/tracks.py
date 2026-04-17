@@ -33,7 +33,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tracking import path_rois, path_masks_frame, path_labels_frame, path_bf_pointer
-from tracking.detection import decode_masks
+from tracking.detection import decode_masks, tighten_boxes
 from pipemanager.imgstruct import NDTiffGrid
 
 # ---------------------------------------------------------------------------
@@ -275,6 +275,9 @@ def _load_detections(
             payload = json.load(fh)
         rles = payload.get('masks', [])
         masks = decode_masks(rles) if rles else None
+
+    if boxes is not None and masks is not None and len(boxes) > 0:
+        boxes = tighten_boxes(boxes, masks)
 
     return boxes, masks, labels
 
@@ -523,7 +526,7 @@ def render_frame(
 # ---------------------------------------------------------------------------
 
 def _compute_background(grid: NDTiffGrid, n_frames: int = _NUM_BG_FRAMES) -> np.ndarray:
-    """Compute a background image by averaging the first *n_frames* raw frames.
+    """Compute a background image by averaging randomly sampled frames from the last third.
 
     Parameters
     ----------
@@ -537,9 +540,13 @@ def _compute_background(grid: NDTiffGrid, n_frames: int = _NUM_BG_FRAMES) -> np.
     np.ndarray
         Float32 background array with shape ``(H, W)``.
     """
-    n = min(n_frames, grid.sequence_size())
-    print(f"  Computing background from first {n} frames ...")
-    stack = np.stack([grid._get_raw(i) for i in range(n)], axis=0)
+    total = grid.sequence_size()
+    start = total - total // 3
+    pool = list(range(start, total))
+    n = min(n_frames, len(pool))
+    indices = sorted(np.random.choice(pool, size=n, replace=False).tolist())
+    print(f"  Computing background from {n} frames sampled from last third ({start}–{total - 1}) ...")
+    stack = np.stack([grid._get_raw(i) for i in indices], axis=0)
     return stack.mean(axis=0).astype(np.float32)
 
 

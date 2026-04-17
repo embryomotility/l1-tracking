@@ -32,6 +32,7 @@ Usage
 import sys
 import os
 import csv
+import json
 import argparse
 from collections import defaultdict
 from inspect import getmembers, isfunction
@@ -47,7 +48,6 @@ from tqdm import tqdm
 # Allow running from the repo root without install
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tracking import path_masks_frame, path_labels_frame
 from tracking.tracker import DetectionParser, Tracker
 from tracking.aux import (
     setup_logging,
@@ -106,7 +106,7 @@ def run(
         logger = setup_logging(data_dir, 'l1-tracking')
 
     masks_dir = Path(data_dir) / 'processing' / 'masks'
-    mask_files = sorted(masks_dir.glob('masks_*.npy'))
+    mask_files = sorted(masks_dir.glob('masks_*.json'))
     n_frames = len(mask_files)
 
     if n_frames == 0:
@@ -130,11 +130,11 @@ def run(
     logger.info('Starting tracking...')
     t0 = time.perf_counter()
 
-    for frame_idx in tqdm(range(n_frames), desc='Tracking frames'):
-        mask   = np.load(path_masks_frame(frame_idx, data_dir))
-        labels = np.load(path_labels_frame(frame_idx, data_dir))
+    for frame_idx, mask_file in enumerate(tqdm(mask_files, desc='Tracking frames')):
+        with open(mask_file) as fh:
+            payload = json.load(fh)
 
-        detections = parser.parse_frame(mask, labels)
+        detections = parser.parse_frame_json(payload)
         traj_rows, occ_rows = tracker.update(
             frame_idx, detections, timestamp=float(frame_idx) * dt
         )
