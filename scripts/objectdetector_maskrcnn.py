@@ -270,10 +270,15 @@ def train(args):
         print('Mixed precision training enabled.')
 
     num_epochs = args.num_epochs
+    patience = args.early_stop_patience
+    min_delta = args.early_stop_min_delta
+
+    best_loss = float('inf')
+    epochs_without_improvement = 0
 
     for epoch in range(num_epochs):
         # training for one epoch
-        train_one_epoch(model, optimizer, dl, device, epoch, print_freq=10, scaler=scaler)
+        metric_logger = train_one_epoch(model, optimizer, dl, device, epoch, print_freq=10, scaler=scaler)
         # update the learning rate
         lr_scheduler.step()
         # evaluate on the test dataset
@@ -285,8 +290,25 @@ def train(args):
             save_checkpoint(model, optimizer, lr_scheduler, epoch,
                             f'{base}_epoch{epoch:03d}.pth', scaler)
 
-    torch.save(model.state_dict(), cfg_parse.model_path(cfg))
-    print(f'Saved model to {cfg_parse.model_path(cfg)}')
+        # early stopping
+        if patience > 0:
+            epoch_loss = metric_logger.loss.global_avg
+            if epoch_loss < best_loss - min_delta:
+                best_loss = epoch_loss
+                epochs_without_improvement = 0
+                torch.save(model.state_dict(), cfg_parse.model_path(cfg))
+                print(f'[EarlyStopping] New best loss {best_loss:.4f} at epoch {epoch}; model saved.')
+            else:
+                epochs_without_improvement += 1
+                print(f'[EarlyStopping] No improvement for {epochs_without_improvement}/{patience} epochs '
+                      f'(loss={epoch_loss:.4f}, best={best_loss:.4f}).')
+                if epochs_without_improvement >= patience:
+                    print(f'[EarlyStopping] Stopping at epoch {epoch}.')
+                    break
+
+    if patience == 0:
+        torch.save(model.state_dict(), cfg_parse.model_path(cfg))
+        print(f'Saved model to {cfg_parse.model_path(cfg)}')
 
 def viz(args):
     cfg = cfg_parse.load(args.ini)
@@ -417,6 +439,24 @@ if __name__=="__main__":
                         default = 0.0,
                         type = float,
                         help = "Max gradient norm for clipping (0.0 = disabled; recommended: 10.0)"
+                        )
+
+    parser.add_argument('--early_stop_patience',
+                        action = 'store',
+                        dest = 'early_stop_patience',
+                        required = False,
+                        default = 0,
+                        type = int,
+                        help = "Stop if loss does not improve for N consecutive epochs (0 = disabled)"
+                        )
+
+    parser.add_argument('--early_stop_min_delta',
+                        action = 'store',
+                        dest = 'early_stop_min_delta',
+                        required = False,
+                        default = 1e-4,
+                        type = float,
+                        help = "Minimum loss decrease to count as improvement for early stopping"
                         )
 
     args = parser.parse_args()
