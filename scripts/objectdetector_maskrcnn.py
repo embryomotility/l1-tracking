@@ -92,7 +92,8 @@ class ImageDataset(torch.utils.data.Dataset):
                 masks_full[i, y1c:y2c, x1c:x2c] = m[dy:dy + mh, dx:dx + mw]
 
         boxes  = np.array(boxes_list,  dtype=np.float32) if boxes_list  else np.zeros((0, 4), dtype=np.float32)
-        labels = torch.as_tensor(labels_list, dtype=torch.int64)
+        # All embryos treated as a single class (hatch state classified separately)
+        labels = torch.ones(len(labels_list), dtype=torch.int64)
         masks  = torch.from_numpy(masks_full)
 
         if boxes.shape[0] == 0:

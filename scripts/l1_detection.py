@@ -60,6 +60,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tracking import (
     path_embryo_rois, path_embryo_masks, path_embryo_labels,
     path_larval_rois, path_larval_masks, path_larval_labels,
+    path_embryo_rois_fixed,
 )
 from tracking.aux import path_bf_pointer, setup_logging
 from tracking.detection import load_maskrcnn, predict_detection_bb, plot_boxes_on_image, encode_masks
@@ -260,6 +261,65 @@ def detect(
     loader.join()
     saver.join()
     logger.info(f'{detector} detection complete.')
+
+
+def detect_once(
+        data_dir: str,
+        model_path: str,
+        roi_x: int,
+        roi_y: int,
+        threshold: float = 0.5,
+        logger: Optional[logging.Logger] = None,
+        **kwargs) -> None:
+    """Run embryo detection on frame 0 only and save fixed ROI boxes.
+
+    Embryos are stationary across all frames, so a single detection on
+    the first frame is sufficient.  The resulting N×4 bounding-box array
+    is saved to ``<data_dir>/processing/embryo/rois_fixed.npy`` and
+    reused by downstream scripts for all time points.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+    model_path : str
+        Path to the embryo Mask R-CNN checkpoint (``.pth``).
+    roi_x : int
+        ROI width in pixels.
+    roi_y : int
+        ROI height in pixels.
+    threshold : float
+        Detection confidence threshold (default 0.5).
+    logger : logging.Logger, optional
+        Logger instance; created automatically if not provided.
+    """
+    if logger is None:
+        logger = setup_logging(data_dir, 'l1-detection-embryo-once')
+
+    grid = NDTiffGrid(path_bf_pointer(data_dir))
+    img_dims = grid.array_shape()
+    logger.info(f'Loaded NDTiffGrid: {grid.sequence_size()} frames, shape {img_dims}')
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    logger.info(f'Using device: {device}')
+    logger.info(f'Loading embryo model: {model_path}')
+    model = load_maskrcnn(
+        model_path,
+        num_classes=_DETECTOR_CFG['embryo']['num_classes'],
+        device=device,
+        rpn_pre_nms_top_n_test=200,
+        rpn_post_nms_top_n_test=100,
+        box_detections_per_img=20,
+    )
+
+    tensor = _to_tensor(grid[0]).to(device)
+    with torch.no_grad():
+        pred = model([tensor])[0]
+
+    boxes, _, _ = predict_detection_bb(pred, threshold, (roi_x, roi_y), img_dims)
+    out_path = path_embryo_rois_fixed(data_dir)
+    np.save(str(out_path), boxes)
+    logger.info(f'Detected {len(boxes)} embryos in frame 0. Saved to {out_path}')
 
 
 def validate(
