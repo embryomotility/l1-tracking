@@ -22,7 +22,7 @@ import csv
 import json
 import sys
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tracking import path_rois, path_masks_frame, path_labels_frame, path_bf_pointer
 from tracking.aux import path_trajectories
-from tracking.detection import decode_masks
+from tracking.detection import decode_masks, tighten_boxes
 from pipemanager.imgstruct import NDTiffGrid
 
 # ---------------------------------------------------------------------------
@@ -66,15 +66,24 @@ DEFAULT_COLOR = (0, 255, 255)
 # ---------------------------------------------------------------------------
 KEY_QUIT          = ord("q")
 KEY_TOGGLE_ROIS   = ord("r")
-KEY_TOGGLE_TRACKS = ord("t")
 KEY_PREV_FRAME    = ord("j")
 KEY_NEXT_FRAME    = ord("k")
 KEY_TOGGLE_BG     = ord("b")
+KEY_TOGGLE_TRACKS = ord("t")
 
 KEYMAP_LABEL = "j/k: prev/next  r: ROIs  t: tracks  b: bg-sub  q: quit"
 
-# Number of past frames drawn as a track trail.
-_TRAIL_LEN = 50
+# Number of frames of trajectory trail to draw behind current position.
+_TRAIL_LEN = 30
+
+# Distinct BGR colours for up to 20 tracks, cycling beyond that.
+_TRACK_COLORS: list[tuple[int, int, int]] = [
+    (255,  64,  64), (64, 255,  64), ( 64,  64, 255), (255, 255,  64),
+    (255,  64, 255), ( 64, 255, 255), (255, 160,  32), ( 32, 160, 255),
+    (160, 255,  32), (160,  32, 255), (255,  32, 160), ( 32, 255, 160),
+    (200, 200, 200), (128,   0, 255), (  0, 128, 255), (255, 128,   0),
+    (  0, 255, 128), (128, 255,   0), (255,   0, 128), (  0,   0, 180),
+]
 
 # Number of frames averaged to compute background on-the-fly.
 _NUM_BG_FRAMES = 100
@@ -240,6 +249,112 @@ class FrameReader:
         self._pool.shutdown(wait=False)
 
 # ---------------------------------------------------------------------------
+# Trajectory loader and overlay
+# ---------------------------------------------------------------------------
+
+def _load_trajectories(
+    data_dir: str,
+) -> tuple[dict[int, list[tuple[int, float, float, bool]]], dict[int, list[tuple[int, float, float]]]]:
+    """Load trajectories.csv and build per-frame and per-track lookups.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+
+    Returns
+    -------
+    tuple of (by_frame, by_track)
+        ``by_frame`` : dict mapping frame_idx → list of (track_id, cx, cy, occluded)
+        ``by_track``  : dict mapping track_id → list of (frame_idx, cx, cy) sorted by frame
+    """
+    traj_path = path_trajectories(data_dir)
+    by_frame: dict[int, list[tuple[int, float, float, bool]]] = defaultdict(list)
+    by_track: dict[int, list[tuple[int, float, float]]]       = defaultdict(list)
+
+    if not traj_path.exists():
+        return by_frame, by_track
+
+    with open(traj_path, newline='') as fh:
+        for row in csv.DictReader(fh):
+            fidx     = int(row['frame_idx'])
+            tid      = int(row['track_id'])
+            cx       = float(row['cx'])
+            cy       = float(row['cy'])
+            occluded = row['occluded'].strip().lower() in ('1', 'true', 'yes')
+            by_frame[fidx].append((tid, cx, cy, occluded))
+            by_track[tid].append((fidx, cx, cy))
+
+    for tid in by_track:
+        by_track[tid].sort(key=lambda t: t[0])
+
+    return by_frame, by_track
+
+
+def _draw_tracks(
+    bgr: np.ndarray,
+    frame_idx: int,
+    by_frame: dict[int, list[tuple[int, float, float, bool]]],
+    by_track: dict[int, list[tuple[int, float, float]]],
+    scale: float,
+    trail_len: int = _TRAIL_LEN,
+) -> np.ndarray:
+    """Draw track trails and current-position labels on *bgr*.
+
+    Each track gets a consistent colour.  A polyline shows the last
+    *trail_len* positions; the current centroid is marked with a filled
+    circle and the track ID is printed beside it.  Occluded centroids are
+    drawn as hollow circles.
+
+    Parameters
+    ----------
+    bgr : np.ndarray
+        BGR display image (already scaled for display).
+    frame_idx : int
+        Current frame index.
+    by_frame : dict
+        Per-frame list of (track_id, cx, cy, occluded).
+    by_track : dict
+        Per-track list of (frame_idx, cx, cy) sorted by frame.
+    scale : float
+        Factor to convert original image coords to display coords.
+    trail_len : int
+        Number of past frames to include in the polyline trail.
+
+    Returns
+    -------
+    np.ndarray
+        BGR image with track overlay drawn.
+    """
+    out = bgr.copy()
+    current = by_frame.get(frame_idx, [])
+
+    for tid, cx, cy, occluded in current:
+        color = _TRACK_COLORS[tid % len(_TRACK_COLORS)]
+
+        # Draw trail polyline.
+        trail = [(int(x * scale), int(y * scale))
+                 for f, x, y in by_track[tid]
+                 if frame_idx - trail_len <= f <= frame_idx]
+        if len(trail) >= 2:
+            pts = np.array(trail, dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(out, [pts], isClosed=False, color=color,
+                          thickness=1, lineType=cv2.LINE_AA)
+
+        # Draw current centroid.
+        cx_d, cy_d = int(cx * scale), int(cy * scale)
+        if occluded:
+            cv2.circle(out, (cx_d, cy_d), 5, color, 1, lineType=cv2.LINE_AA)
+        else:
+            cv2.circle(out, (cx_d, cy_d), 5, color, -1, lineType=cv2.LINE_AA)
+
+        cv2.putText(out, str(tid), (cx_d + 7, cy_d - 4),
+                    FONT, FONT_SCALE, color, FONT_THICKNESS, cv2.LINE_AA)
+
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Per-frame detection loader
 # ---------------------------------------------------------------------------
 
@@ -282,115 +397,10 @@ def _load_detections(
         rles = payload.get('masks', [])
         masks = decode_masks(rles) if rles else None
 
+    if boxes is not None and masks is not None and len(boxes) > 0:
+        boxes = tighten_boxes(boxes, masks)
+
     return boxes, masks, labels
-
-# ---------------------------------------------------------------------------
-# Track helpers
-# ---------------------------------------------------------------------------
-
-def _track_color(track_id: int) -> tuple[int, int, int]:
-    """Return a stable BGR color for *track_id* via evenly-spaced HSV hues.
-
-    Parameters
-    ----------
-    track_id : int
-        Track identifier.
-
-    Returns
-    -------
-    tuple[int, int, int]
-        BGR color suitable for cv2 drawing functions.
-    """
-    hue = int((track_id * 47) % 180)
-    hsv = np.array([[[hue, 220, 200]]], dtype=np.uint8)
-    bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0]
-    return (int(bgr[0]), int(bgr[1]), int(bgr[2]))
-
-
-def _load_tracks(
-    data_dir: str,
-) -> tuple[dict[int, list[tuple[int, float, float]]], dict[int, list[tuple[int, float, float]]]]:
-    """Load trajectories.csv into per-frame and per-track lookup dicts.
-
-    Parameters
-    ----------
-    data_dir : str
-        Root data directory.
-
-    Returns
-    -------
-    by_frame : dict[int, list[tuple[int, float, float]]]
-        Maps ``frame_idx`` → ``[(track_id, cx, cy), ...]``.
-    by_track : dict[int, list[tuple[int, float, float]]]
-        Maps ``track_id`` → ``[(frame_idx, cx, cy), ...]`` sorted by frame.
-        Empty dicts are returned when no trajectories file is found.
-    """
-    traj_path = path_trajectories(data_dir)
-    if not Path(traj_path).exists():
-        return {}, {}
-    by_frame: dict[int, list[tuple[int, float, float]]] = {}
-    by_track: dict[int, list[tuple[int, float, float]]] = {}
-    with open(traj_path, newline='') as fh:
-        for row in csv.DictReader(fh):
-            fidx = int(row['frame_idx'])
-            tid  = int(row['track_id'])
-            cx   = float(row['cx'])
-            cy   = float(row['cy'])
-            by_frame.setdefault(fidx, []).append((tid, cx, cy))
-            by_track.setdefault(tid,  []).append((fidx, cx, cy))
-    return by_frame, by_track
-
-
-def _draw_tracks(
-    bgr: np.ndarray,
-    frame_idx: int,
-    by_frame: dict[int, list[tuple[int, float, float]]],
-    by_track: dict[int, list[tuple[int, float, float]]],
-    scale: float,
-    trail_len: int = _TRAIL_LEN,
-) -> np.ndarray:
-    """Draw track trails and current-position markers on *bgr*.
-
-    For each track active at *frame_idx* a polyline of its last *trail_len*
-    positions is drawn, followed by a filled circle at the current centroid
-    and a text label with the track ID.
-
-    Parameters
-    ----------
-    bgr : np.ndarray
-        BGR display image (already scaled for display).
-    frame_idx : int
-        Current frame index.
-    by_frame : dict
-        ``frame_idx`` → ``[(track_id, cx, cy), ...]``.
-    by_track : dict
-        ``track_id`` → ``[(frame_idx, cx, cy), ...]``.
-    scale : float
-        Scale factor converting original image coordinates to display pixels.
-    trail_len : int
-        Number of past frames included in the trail (default ``_TRAIL_LEN``).
-
-    Returns
-    -------
-    np.ndarray
-        BGR image with track overlay drawn in-place on a copy.
-    """
-    result = bgr.copy()
-    for tid, cx, cy in by_frame.get(frame_idx, []):
-        color   = _track_color(tid)
-        history = [
-            (int(x * scale), int(y * scale))
-            for f, x, y in by_track.get(tid, [])
-            if frame_idx - trail_len <= f <= frame_idx
-        ]
-        if len(history) >= 2:
-            pts = np.array(history, dtype=np.int32).reshape(-1, 1, 2)
-            cv2.polylines(result, [pts], False, color, 1, cv2.LINE_AA)
-        cx_d, cy_d = int(cx * scale), int(cy * scale)
-        cv2.circle(result, (cx_d, cy_d), 4, color, -1, cv2.LINE_AA)
-        cv2.putText(result, str(tid), (cx_d + 6, cy_d - 6),
-                    FONT, FONT_SCALE, color, FONT_THICKNESS, cv2.LINE_AA)
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -622,13 +632,15 @@ def render_frame(
     labels : np.ndarray or None
         Class labels for this frame.
     show_tracks : bool
-        Whether to draw the track overlay.
+        Whether to draw trajectory trails and track-ID labels.
     by_frame : dict or None
-        Per-frame track lookup from ``_load_tracks``.
+        Per-frame trajectory lookup (from ``_load_trajectories``).
     by_track : dict or None
-        Per-track position history from ``_load_tracks``.
+        Per-track trajectory lookup (from ``_load_trajectories``).
     show_bg : bool
         Whether *frame* is the background-subtracted detector input.
+    display_max : int
+        Maximum pixel dimension for display scaling.
 
     Returns
     -------
@@ -644,9 +656,8 @@ def render_frame(
     else:
         frame_panel = bgr_scaled
 
-    if show_tracks and by_frame is not None:
-        frame_panel = _draw_tracks(frame_panel, frame_idx, by_frame,
-                                   by_track or {}, scale)
+    if show_tracks and by_frame is not None and by_track is not None:
+        frame_panel = _draw_tracks(frame_panel, frame_idx, by_frame, by_track, scale)
 
     width    = frame_panel.shape[1]
     n_dets   = len(boxes) if boxes is not None else None
@@ -664,7 +675,7 @@ def render_frame(
 # ---------------------------------------------------------------------------
 
 def _compute_background(grid: NDTiffGrid, n_frames: int = _NUM_BG_FRAMES) -> np.ndarray:
-    """Compute a background image by averaging the first *n_frames* raw frames.
+    """Compute a background image by averaging randomly sampled frames from the last third.
 
     Parameters
     ----------
@@ -678,9 +689,13 @@ def _compute_background(grid: NDTiffGrid, n_frames: int = _NUM_BG_FRAMES) -> np.
     np.ndarray
         Float32 background array with shape ``(H, W)``.
     """
-    n = min(n_frames, grid.sequence_size())
-    print(f"  Computing background from first {n} frames ...")
-    stack = np.stack([grid._get_raw(i) for i in range(n)], axis=0)
+    total = grid.sequence_size()
+    start = total - total // 3
+    pool = list(range(start, total))
+    n = min(n_frames, len(pool))
+    indices = sorted(np.random.choice(pool, size=n, replace=False).tolist())
+    print(f"  Computing background from {n} frames sampled from last third ({start}–{total - 1}) ...")
+    stack = np.stack([grid._get_raw(i) for i in indices], axis=0)
     return stack.mean(axis=0).astype(np.float32)
 
 
@@ -751,17 +766,17 @@ def main() -> None:
     first_frame = reader.get_frame(0)
     _, scale    = _scale_to_fit(_normalize_frame(first_frame), display_max)
 
-    # Load tracks once at startup (empty dicts if trajectories.csv is absent).
-    by_frame, by_track = _load_tracks(data_dir)
-    if by_frame:
-        print(f"  Loaded trajectories: {len(by_track)} tracks across {len(by_frame)} frames")
+    print("  Loading trajectories ...")
+    by_frame, by_track = _load_trajectories(data_dir)
+    if by_track:
+        print(f"  Loaded {len(by_track)} tracks across {len(by_frame)} frames")
     else:
-        print("  No trajectories.csv found — track overlay unavailable")
+        print("  No trajectories found — run the tracker first to enable track overlay")
 
     frame_idx   = 0
     show_rois   = True
-    show_tracks = False
     show_bg     = False
+    show_tracks = False
     boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
     cv2.namedWindow("tracks_viewer", cv2.WINDOW_AUTOSIZE)

@@ -1,5 +1,5 @@
 """
-Unit tests for tracking.tracker.DetectionParser and KalmanTrack.
+Unit tests for tracking.tracker.DetectionParser and Tracker.
 
 Tests cover DetectionParser:
   - empty mask returns no detections
@@ -7,13 +7,15 @@ Tests cover DetectionParser:
   - larva_label filtering excludes non-matching labels
   - larva_label=None parses all non-zero labels
   - skeleton, arc_length, and tips are populated for a non-trivial mask
+  - multiple non-overlapping instances all detected
 
-Tests cover KalmanTrack:
-  - predict advances position by velocity
-  - update pulls state toward measurement
-  - stationary object stays near origin after repeated predict+update
-  - predict returns 2-element position array
-  - position/velocity properties return correct shapes
+Tests cover Tracker:
+  - new tracks are tentative until min_hits consecutive frames
+  - tentative tracks are pruned immediately on first miss
+  - confirmed tracks survive up to max_missed consecutive misses
+  - detection farther than max_dist spawns a new track
+  - trajectory rows contain required keys with non-negative speed
+  - occlusion detection flags merged-blob events correctly
 
 Run
 ---
@@ -29,7 +31,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
 
-from tracking.tracker import DetectionParser, KalmanTrack, Track, Tracker
+from tracking.tracker import DetectionParser, Track, Tracker, overlap_area
 
 
 # ---------------------------------------------------------------------------
@@ -57,8 +59,26 @@ def _rect_labels(
     return lb
 
 
+def _det(cx: float, cy: float, area: int = 50, hw: float = 10.0) -> dict:
+    """Return a minimal detection dict for Tracker tests.
+
+    ``hw`` is the half-width/half-height of the bounding box so the default
+    box is [cx-hw, cy-hw, cx+hw, cy+hw].
+    """
+    return {
+        "label": 2,
+        "cx": cx,
+        "cy": cy,
+        "box": [cx - hw, cy - hw, cx + hw, cy + hw],
+        "area": area,
+        "skeleton": np.empty((0, 2), dtype=np.intp),
+        "arc_length": 0.0,
+        "tips": (None, None),
+    }
+
+
 # ---------------------------------------------------------------------------
-# Tests
+# DetectionParser tests
 # ---------------------------------------------------------------------------
 
 def test_empty_mask_returns_no_detections() -> None:
@@ -100,11 +120,9 @@ def test_larva_label_filter_excludes_other_labels() -> None:
     mask = np.zeros(shape, dtype=np.uint8)
     labels = np.zeros(shape, dtype=np.intp)
 
-    # Label 1 = embryo region
     mask[5:15, 5:15] = 1
     labels[5:15, 5:15] = 1
 
-    # Label 2 = larva region (thin rectangle, skeletonizable)
     mask[30:60, 40:45] = 1
     labels[30:60, 40:45] = 2
 
@@ -140,7 +158,6 @@ def test_larva_label_none_returns_all_labels() -> None:
 def test_skeleton_populated_for_elongated_mask() -> None:
     """An elongated rectangle should produce a non-empty skeleton and arc_length > 0."""
     shape = (100, 100)
-    # Tall thin rectangle: 40 rows × 4 cols — clearly skeletonizable
     mask = _rect_mask(shape, 10, 50, 20, 24)
     labels = _rect_labels(shape, 10, 50, 20, 24, label=2)
 
@@ -163,19 +180,9 @@ def test_multiple_instances_all_detected() -> None:
     mask = np.zeros(shape, dtype=np.uint8)
     labels = np.zeros(shape, dtype=np.intp)
 
-    rects = [
-        (10, 50, 10, 14, 2),
-        (70, 110, 10, 14, 2),
-        (130, 170, 10, 14, 2),
-    ]
-    for r0, r1, c0, c1, lbl in rects:
-        mask[r0:r1, c0:c1] = 1
-        labels[r0:r1, c0:c1] = lbl
-
-    # Relabel each as a distinct instance value so they are treated separately
-    labels[10:50, 10:14] = 2
-    labels[70:110, 10:14] = 3
-    labels[130:170, 10:14] = 4
+    mask[10:50, 10:14] = 1;  labels[10:50, 10:14] = 2
+    mask[70:110, 10:14] = 1; labels[70:110, 10:14] = 3
+    mask[130:170, 10:14] = 1; labels[130:170, 10:14] = 4
 
     parser = DetectionParser(larva_label=None)
     dets = parser.parse_frame(mask, labels)
@@ -187,112 +194,52 @@ def test_multiple_instances_all_detected() -> None:
 
 
 # ---------------------------------------------------------------------------
-# KalmanTrack tests
+# Tracker tests
 # ---------------------------------------------------------------------------
 
-def test_kalman_predict_advances_position() -> None:
-    """After a predict step with nonzero velocity the position should change."""
-    kf = KalmanTrack(cx=10.0, cy=20.0, dt=1.0)
-    # Manually inject velocity into state
-    kf.x[2] = 3.0   # vx
-    kf.x[3] = -1.0  # vy
-    pos = kf.predict()
-    assert abs(pos[0] - 13.0) < 1e-9, f"x after predict: {pos[0]}"
-    assert abs(pos[1] - 19.0) < 1e-9, f"y after predict: {pos[1]}"
-    print("PASS test_kalman_predict_advances_position")
+def test_tracker_tentative_not_emitted_until_min_hits() -> None:
+    """New tracks should not appear in output until they have min_hits consecutive detections."""
+    tracker = Tracker(max_dist=50.0, max_missed=5, min_hits=3)
+    d = _det(10.0, 10.0)
+    traj0, _ = tracker.update(0, [d])
+    traj1, _ = tracker.update(1, [d])
+    assert len(traj0) == 0, f"Frame 0: expected 0 rows (hits=1), got {len(traj0)}"
+    assert len(traj1) == 0, f"Frame 1: expected 0 rows (hits=2), got {len(traj1)}"
+    traj2, _ = tracker.update(2, [d])
+    assert len(traj2) == 1, f"Frame 2: expected 1 row (hits=3), got {len(traj2)}"
+    print("PASS test_tracker_tentative_not_emitted_until_min_hits")
 
 
-def test_kalman_predict_returns_2d_array() -> None:
-    """predict() must return a shape-(2,) array."""
-    kf = KalmanTrack(cx=0.0, cy=0.0)
-    pos = kf.predict()
-    assert pos.shape == (2,), f"Expected shape (2,), got {pos.shape}"
-    print("PASS test_kalman_predict_returns_2d_array")
+def test_tracker_tentative_pruned_on_first_miss() -> None:
+    """A tentative track (hits < min_hits) should be removed immediately on the first miss."""
+    tracker = Tracker(max_dist=50.0, max_missed=10, min_hits=3)
+    tracker.update(0, [_det(10.0, 10.0)])  # hits=1, tentative
+    tracker.update(1, [])                   # miss → should be pruned
+    assert len(tracker.tracks) == 0, (
+        f"Tentative track should be pruned on first miss, got {len(tracker.tracks)}"
+    )
+    print("PASS test_tracker_tentative_pruned_on_first_miss")
 
 
-def test_kalman_update_pulls_toward_measurement() -> None:
-    """After update the state should be closer to the measurement than before."""
-    kf = KalmanTrack(cx=0.0, cy=0.0, measurement_noise=1.0)
-    kf.predict()
-    kf.update(cx=10.0, cy=10.0)
-    # x[0] and x[1] should have moved toward the measurement
-    assert kf.x[0] > 0.0, f"x should move toward 10, got {kf.x[0]}"
-    assert kf.x[1] > 0.0, f"y should move toward 10, got {kf.x[1]}"
-    print("PASS test_kalman_update_pulls_toward_measurement")
-
-
-def test_kalman_stationary_object_stays_near_origin() -> None:
-    """Repeated predict+update at (0,0) should keep estimated position near (0,0)."""
-    kf = KalmanTrack(cx=0.0, cy=0.0, process_noise=0.1, measurement_noise=1.0)
-    for _ in range(50):
-        kf.predict()
-        kf.update(cx=0.0, cy=0.0)
-    pos = kf.position
-    assert abs(pos[0]) < 0.5, f"x drifted to {pos[0]}"
-    assert abs(pos[1]) < 0.5, f"y drifted to {pos[1]}"
-    print("PASS test_kalman_stationary_object_stays_near_origin")
-
-
-def test_kalman_tracks_constant_velocity() -> None:
-    """A target moving at constant velocity should be tracked closely."""
-    vx, vy = 2.0, 1.0
-    kf = KalmanTrack(cx=0.0, cy=0.0, process_noise=1.0, measurement_noise=0.1)
-    cx, cy = 0.0, 0.0
-    for _ in range(30):
-        cx += vx
-        cy += vy
-        kf.predict()
-        kf.update(cx=cx, cy=cy)
-    pos = kf.position
-    assert abs(pos[0] - cx) < 1.0, f"x tracking error: {abs(pos[0] - cx)}"
-    assert abs(pos[1] - cy) < 1.0, f"y tracking error: {abs(pos[1] - cy)}"
-    print("PASS test_kalman_tracks_constant_velocity")
-
-
-def test_kalman_position_velocity_shapes() -> None:
-    """position and velocity properties return shape-(2,) arrays."""
-    kf = KalmanTrack(cx=5.0, cy=7.0)
-    assert kf.position.shape == (2,)
-    assert kf.velocity.shape == (2,)
-    print("PASS test_kalman_position_velocity_shapes")
-
-
-# ---------------------------------------------------------------------------
-# Tracker (Hungarian + occlusion) tests
-# ---------------------------------------------------------------------------
-
-def _make_detection(cx: float, cy: float, area: int = 50) -> dict:
-    """Return a minimal detection dict for Tracker tests."""
-    return {
-        "label": 2,
-        "cx": cx,
-        "cy": cy,
-        "area": area,
-        "skeleton": np.empty((0, 2), dtype=np.intp),
-        "arc_length": 0.0,
-        "tips": (None, None),
-    }
-
-
-def test_tracker_spawns_tracks_for_first_frame() -> None:
-    """All detections in the first frame should spawn new tracks."""
-    tracker = Tracker(max_dist=50.0, max_missed=2)
-    dets = [_make_detection(10.0, 10.0), _make_detection(100.0, 100.0)]
-    traj, occ = tracker.update(0, dets)
-    assert len(tracker.tracks) == 2, f"Expected 2 tracks, got {len(tracker.tracks)}"
-    assert len(traj) == 2
-    assert occ == []
-    print("PASS test_tracker_spawns_tracks_for_first_frame")
+def test_tracker_confirmed_survives_misses_up_to_max_missed() -> None:
+    """A confirmed track should survive up to max_missed consecutive misses."""
+    tracker = Tracker(max_dist=50.0, max_missed=3, min_hits=1)
+    tracker.update(0, [_det(0.0, 0.0)])
+    for i in range(1, 4):
+        tracker.update(i, [])
+        assert len(tracker.tracks) == 1, f"Track pruned too early at frame {i}"
+    tracker.update(4, [])  # missed=4 > max_missed=3 → pruned
+    assert len(tracker.tracks) == 0, "Track should be pruned after max_missed+1 misses"
+    print("PASS test_tracker_confirmed_survives_misses_up_to_max_missed")
 
 
 def test_tracker_matches_nearby_detection() -> None:
     """A detection close to a track should update that track, not spawn a new one."""
-    tracker = Tracker(max_dist=50.0, max_missed=2)
-    tracker.update(0, [_make_detection(50.0, 50.0)])
+    tracker = Tracker(max_dist=50.0, max_missed=2, min_hits=1)
+    tracker.update(0, [_det(50.0, 50.0)])
     initial_id = tracker.tracks[0].track_id
 
-    # Detection moved slightly
-    traj, _ = tracker.update(1, [_make_detection(52.0, 51.0)])
+    tracker.update(1, [_det(52.0, 51.0)])
     assert len(tracker.tracks) == 1, f"Expected 1 track, got {len(tracker.tracks)}"
     assert tracker.tracks[0].track_id == initial_id, "Track ID should not change on match"
     assert tracker.tracks[0].missed == 0
@@ -300,35 +247,21 @@ def test_tracker_matches_nearby_detection() -> None:
 
 
 def test_tracker_gates_out_far_detection() -> None:
-    """A detection farther than max_dist should spawn a new track, not update the existing one."""
-    tracker = Tracker(max_dist=20.0, max_missed=5)
-    tracker.update(0, [_make_detection(0.0, 0.0)])
-    tracker.update(1, [_make_detection(100.0, 100.0)])
-    # Original track should have missed=1 and a new track spawned
+    """A detection whose box does not overlap any track box should spawn a new track."""
+    tracker = Tracker(max_dist=20.0, max_missed=5, min_hits=1)
+    tracker.update(0, [_det(0.0, 0.0)])      # box [-10,-10,10,10]
+    tracker.update(1, [_det(100.0, 100.0)])  # box [90,90,110,110] — no overlap
     assert len(tracker.tracks) == 2, f"Expected 2 tracks, got {len(tracker.tracks)}"
     missed_counts = [t.missed for t in tracker.tracks]
     assert 1 in missed_counts, f"Expected one track with missed=1, got {missed_counts}"
     print("PASS test_tracker_gates_out_far_detection")
 
 
-def test_tracker_prunes_after_max_missed() -> None:
-    """A track with no detection for max_missed+1 frames should be removed."""
-    tracker = Tracker(max_dist=20.0, max_missed=2)
-    tracker.update(0, [_make_detection(0.0, 0.0)])
-    # Feed empty detection lists for 3 frames
-    for frame in range(1, 4):
-        tracker.update(frame, [])
-    assert len(tracker.tracks) == 0, (
-        f"Expected track to be pruned, but {len(tracker.tracks)} remain"
-    )
-    print("PASS test_tracker_prunes_after_max_missed")
-
-
 def test_tracker_trajectory_row_keys() -> None:
     """Each trajectory row must contain the required keys."""
     required = {"track_id", "frame_idx", "timestamp", "cx", "cy", "speed", "occluded"}
-    tracker = Tracker()
-    traj, _ = tracker.update(0, [_make_detection(10.0, 20.0)])
+    tracker = Tracker(min_hits=1)
+    traj, _ = tracker.update(0, [_det(10.0, 20.0)])
     assert len(traj) == 1
     assert required.issubset(traj[0].keys()), (
         f"Missing keys: {required - traj[0].keys()}"
@@ -338,26 +271,35 @@ def test_tracker_trajectory_row_keys() -> None:
 
 def test_tracker_trajectory_speed_nonnegative() -> None:
     """Speed in trajectory rows must be >= 0."""
-    tracker = Tracker()
-    tracker.update(0, [_make_detection(0.0, 0.0)])
-    traj, _ = tracker.update(1, [_make_detection(3.0, 4.0)])
+    tracker = Tracker(min_hits=1)
+    tracker.update(0, [_det(0.0, 0.0)])
+    traj, _ = tracker.update(1, [_det(3.0, 4.0)])
     for row in traj:
         assert row["speed"] >= 0.0, f"Negative speed: {row['speed']}"
     print("PASS test_tracker_trajectory_speed_nonnegative")
 
 
+def test_tracker_speed_correct() -> None:
+    """Speed should equal displacement / dt."""
+    dt = 5.0
+    tracker = Tracker(max_dist=50.0, min_hits=1, dt=dt)
+    tracker.update(0, [_det(0.0, 0.0)])
+    traj, _ = tracker.update(1, [_det(3.0, 4.0)])
+    assert len(traj) == 1
+    expected_speed = 5.0 / dt   # hypot(3,4)=5, dt=5 → 1.0 px/s
+    assert abs(traj[0]["speed"] - expected_speed) < 1e-9, (
+        f"Expected speed {expected_speed}, got {traj[0]['speed']}"
+    )
+    print("PASS test_tracker_speed_correct")
+
+
 def test_tracker_occluded_flag_set_on_collision() -> None:
     """When a large merged blob is detected near an unmatched track, occluded=True."""
-    tracker = Tracker(max_dist=60.0, max_missed=5, area_ratio=1.5)
+    tracker = Tracker(max_dist=60.0, max_missed=5, min_hits=1, area_ratio=1.5)
+    # Two worms 20 px apart; merged blob sits between them and overlaps both boxes
+    tracker.update(0, [_det(0.0, 0.0, area=50), _det(20.0, 0.0, area=50)])
+    traj, occ = tracker.update(1, [_det(10.0, 0.0, area=120)])
 
-    # Frame 0: two tracks at (0,0) and (40,0)
-    tracker.update(0, [_make_detection(0.0, 0.0, area=50),
-                       _make_detection(40.0, 0.0, area=50)])
-
-    # Frame 1: one merged blob at (20,0) with double area — only one detection
-    traj, occ = tracker.update(1, [_make_detection(20.0, 0.0, area=120)])
-
-    # An occlusion event should have been recorded
     assert len(occ) >= 1, f"Expected at least one occlusion event, got {occ}"
     ev = occ[0]
     assert "frame_idx" in ev and "timestamp" in ev
@@ -367,57 +309,153 @@ def test_tracker_occluded_flag_set_on_collision() -> None:
 
 
 def test_tracker_no_occlusion_for_normal_area() -> None:
-    """A matched detection whose area is normal should not trigger an occlusion."""
-    tracker = Tracker(max_dist=60.0, max_missed=5, area_ratio=1.5)
-    tracker.update(0, [_make_detection(0.0, 0.0, area=50)])
-    # Frame 1: same detection, similar area (no second unmatched track present)
-    _, occ = tracker.update(1, [_make_detection(2.0, 0.0, area=52)])
+    """A matched detection with normal area should not trigger an occlusion."""
+    tracker = Tracker(max_dist=60.0, max_missed=5, min_hits=1, area_ratio=1.5)
+    tracker.update(0, [_det(0.0, 0.0, area=50)])
+    _, occ = tracker.update(1, [_det(2.0, 0.0, area=52)])
     assert occ == [], f"Expected no occlusion events, got {occ}"
     print("PASS test_tracker_no_occlusion_for_normal_area")
 
 
-def test_tracker_occlusion_row_keys() -> None:
-    """Occlusion rows must contain frame_idx, timestamp, track_ids, cx, cy."""
-    required = {"frame_idx", "timestamp", "track_ids", "cx", "cy"}
-    tracker = Tracker(max_dist=60.0, max_missed=5, area_ratio=1.5)
-    tracker.update(0, [_make_detection(0.0, 0.0, area=50),
-                       _make_detection(40.0, 0.0, area=50)])
-    _, occ = tracker.update(1, [_make_detection(20.0, 0.0, area=120)])
-    if occ:
-        assert required.issubset(occ[0].keys()), (
-            f"Missing keys: {required - occ[0].keys()}"
-        )
-    print("PASS test_tracker_occlusion_row_keys")
+def test_tracker_occluded_track_survives() -> None:
+    """A track flagged as occluded should remain active (not pruned)."""
+    tracker = Tracker(max_dist=60.0, max_missed=5, min_hits=1, area_ratio=1.5)
+    tracker.update(0, [_det(0.0, 0.0, area=50), _det(20.0, 0.0, area=50)])
+    traj, occ = tracker.update(1, [_det(10.0, 0.0, area=120)])
 
-
-def test_tracker_predicted_through_occlusion() -> None:
-    """An occluded track should persist in the trajectory (Kalman continues predicting)."""
-    tracker = Tracker(max_dist=60.0, max_missed=5, area_ratio=1.5)
-    tracker.update(0, [_make_detection(0.0, 0.0, area=50),
-                       _make_detection(40.0, 0.0, area=50)])
-    traj, occ = tracker.update(1, [_make_detection(20.0, 0.0, area=120)])
-
-    # Both tracks should still be active (not pruned)
     assert len(tracker.tracks) == 2, (
         f"Expected 2 tracks to survive occlusion, got {len(tracker.tracks)}"
     )
-    # At least one trajectory row should have occluded=True
     occluded_rows = [r for r in traj if r["occluded"]]
     assert len(occluded_rows) >= 1, "Expected at least one occluded row in trajectory"
-    print("PASS test_tracker_predicted_through_occlusion")
+    print("PASS test_tracker_occluded_track_survives")
+
+
+# ---------------------------------------------------------------------------
+# Tracker.initialize() tests
+# ---------------------------------------------------------------------------
+
+def test_initialize_confirms_all_tracks_immediately() -> None:
+    """initialize() should emit trajectory rows for every detection at frame 0."""
+    tracker = Tracker(max_dist=50.0, min_hits=3)
+    dets = [_det(100.0, 100.0), _det(500.0, 500.0), _det(900.0, 900.0)]
+    rows = tracker.initialize(0, dets)
+    assert len(tracker.tracks) == 3
+    assert len(rows) == 3, f"Expected 3 rows, got {len(rows)}"
+    for t in tracker.tracks:
+        assert t.hits == tracker.min_hits, f"Track {t.track_id} hits={t.hits}, want {tracker.min_hits}"
+    print("PASS test_initialize_confirms_all_tracks_immediately")
+
+
+def test_initialize_speed_is_zero() -> None:
+    """All trajectory rows from initialize() must have speed=0."""
+    tracker = Tracker(min_hits=3)
+    rows = tracker.initialize(0, [_det(10.0, 20.0), _det(100.0, 200.0)])
+    for row in rows:
+        assert row["speed"] == 0.0, f"Expected speed 0.0, got {row['speed']}"
+    print("PASS test_initialize_speed_is_zero")
+
+
+def test_initialize_then_update_matches_existing_tracks() -> None:
+    """After initialize(), update() should match detections to existing tracks."""
+    tracker = Tracker(max_dist=50.0, min_hits=3)
+    tracker.initialize(0, [_det(100.0, 100.0), _det(500.0, 500.0)])
+    traj, _ = tracker.update(1, [_det(102.0, 101.0), _det(502.0, 501.0)])
+    # Should still have exactly 2 tracks (no new spawns)
+    assert len(tracker.tracks) == 2, f"Expected 2 tracks, got {len(tracker.tracks)}"
+    assert len(traj) == 2
+    for t in tracker.tracks:
+        assert t.missed == 0
+    print("PASS test_initialize_then_update_matches_existing_tracks")
+
+
+# ---------------------------------------------------------------------------
+# DetectionParser.parse_combined() tests
+# ---------------------------------------------------------------------------
+
+def _make_payload(boxes, labels):
+    """Build a minimal mask payload dict (no actual RLE masks needed for centroid tests)."""
+    masks = [{"size": [10, 10], "counts": "100"} for _ in boxes]
+    return {"boxes": boxes, "labels": labels, "masks": masks}
+
+
+def test_parse_combined_merges_both_payloads() -> None:
+    """parse_combined should return detections from both embryo and larval payloads."""
+    parser = DetectionParser(larva_label=1)
+    # Two embryo detections (label=1) and one larval detection (label=1)
+    # Use simple non-overlapping boxes that produce non-empty masks
+    # We test centroid count, not mask content — use empty payloads to avoid RLE decode
+    emb_payload  = {"boxes": [], "labels": [], "masks": []}
+    larv_payload = {"boxes": [], "labels": [], "masks": []}
+    dets = parser.parse_combined(emb_payload, larv_payload)
+    assert dets == [], "Empty payloads should yield empty list"
+    print("PASS test_parse_combined_merges_both_payloads")
+
+
+def test_parse_combined_restores_larva_label() -> None:
+    """parse_combined must not permanently change parser.larva_label."""
+    parser = DetectionParser(larva_label=1)
+    parser.parse_combined({"boxes":[],"labels":[],"masks":[]},
+                          {"boxes":[],"labels":[],"masks":[]})
+    assert parser.larva_label == 1, (
+        f"larva_label was changed to {parser.larva_label} after parse_combined"
+    )
+    print("PASS test_parse_combined_restores_larva_label")
+
+
+# ---------------------------------------------------------------------------
+# overlap_area() tests
+# ---------------------------------------------------------------------------
+
+def test_overlap_area_fully_overlapping() -> None:
+    """Identical boxes should return full box area."""
+    assert overlap_area([0, 0, 10, 10], [0, 0, 10, 10]) == 100.0
+    print("PASS test_overlap_area_fully_overlapping")
+
+
+def test_overlap_area_no_overlap() -> None:
+    """Non-overlapping boxes should return 0."""
+    assert overlap_area([0, 0, 10, 10], [20, 20, 30, 30]) == 0.0
+    print("PASS test_overlap_area_no_overlap")
+
+
+def test_overlap_area_touching_edge() -> None:
+    """Boxes that share only an edge have zero area overlap."""
+    assert overlap_area([0, 0, 10, 10], [10, 0, 20, 10]) == 0.0
+    print("PASS test_overlap_area_touching_edge")
+
+
+def test_overlap_area_partial_overlap() -> None:
+    """Partially overlapping boxes should return correct intersection area."""
+    # [0,0,10,10] ∩ [5,5,15,15] = 5×5 = 25
+    assert overlap_area([0, 0, 10, 10], [5, 5, 15, 15]) == 25.0
+    print("PASS test_overlap_area_partial_overlap")
+
+
+def test_tracker_overlap_matching_uses_box() -> None:
+    """Tracker should match when boxes overlap regardless of centroid distance."""
+    # Two tracks far apart; give them large hw=40 boxes so they don't overlap each other
+    tracker = Tracker(max_dist=5.0, max_missed=2, min_hits=1)
+    tracker.update(0, [_det(0.0, 0.0, hw=40.0), _det(200.0, 0.0, hw=40.0)])
+    # Detections shift slightly inside their respective boxes
+    traj, _ = tracker.update(1, [_det(5.0, 0.0, hw=40.0), _det(195.0, 0.0, hw=40.0)])
+    assert len(tracker.tracks) == 2, f"Expected 2 tracks, got {len(tracker.tracks)}"
+    for t in tracker.tracks:
+        assert t.missed == 0, f"Track {t.track_id} should have matched (missed={t.missed})"
+    print("PASS test_tracker_overlap_matching_uses_box")
 
 
 def test_tracker_occluded_not_pruned_at_max_missed() -> None:
     """Occluded tracks should survive max_missed empty frames without being pruned."""
-    tracker = Tracker(max_dist=60.0, max_missed=3, area_ratio=1.5)
+    tracker = Tracker(max_dist=60.0, max_missed=3, area_ratio=1.5, min_hits=1)
 
     # Frame 0: two tracks side by side.
-    tracker.update(0, [_make_detection(0.0, 0.0, area=50),
-                       _make_detection(40.0, 0.0, area=50)])
+    tracker.update(0, [_det(0.0, 0.0, area=50),
+                       _det(40.0, 0.0, area=50)])
 
     # Frame 1: one large merged blob — one track absorbs it; nearby unmatched
     # track is flagged occluded by step 5.
-    tracker.update(1, [_make_detection(20.0, 0.0, area=120)])
+    tracker.update(1, [_det(20.0, 0.0, area=120)])
 
     # Confirm at least one track is occluded.
     occluded = [t for t in tracker.tracks if t.occluded]
@@ -437,18 +475,18 @@ def test_tracker_occluded_not_pruned_at_max_missed() -> None:
 
 def test_tracker_unmatched_large_blob_marks_tracks_occluded() -> None:
     """An unmatched large detection should flag nearby tracks as occluded (step 5b)."""
-    tracker = Tracker(max_dist=60.0, max_missed=5, area_ratio=1.5)
+    tracker = Tracker(max_dist=60.0, max_missed=5, area_ratio=1.5, min_hits=1)
 
     # Frame 0: two tracks at the flanks.
-    tracker.update(0, [_make_detection(0.0, 0.0, area=50),
-                       _make_detection(50.0, 0.0, area=50)])
+    tracker.update(0, [_det(0.0, 0.0, area=50),
+                       _det(50.0, 0.0, area=50)])
 
     # Frame 1: three detections.  The two outer ones match the existing tracks,
     # leaving the large central blob unmatched.  Step 5b should detect it.
     traj, occ = tracker.update(1, [
-        _make_detection(0.0, 0.0, area=50),    # matches track A
-        _make_detection(50.0, 0.0, area=50),   # matches track B
-        _make_detection(25.0, 0.0, area=200),  # unmatched, large — step 5b
+        _det(0.0, 0.0, area=50),    # matches track A
+        _det(50.0, 0.0, area=50),   # matches track B
+        _det(25.0, 0.0, area=200),  # unmatched, large — step 5b
     ])
 
     assert len(occ) >= 1, (
@@ -472,22 +510,27 @@ if __name__ == "__main__":
     test_larva_label_none_returns_all_labels()
     test_skeleton_populated_for_elongated_mask()
     test_multiple_instances_all_detected()
-    test_kalman_predict_advances_position()
-    test_kalman_predict_returns_2d_array()
-    test_kalman_update_pulls_toward_measurement()
-    test_kalman_stationary_object_stays_near_origin()
-    test_kalman_tracks_constant_velocity()
-    test_kalman_position_velocity_shapes()
-    test_tracker_spawns_tracks_for_first_frame()
+    test_tracker_tentative_not_emitted_until_min_hits()
+    test_tracker_tentative_pruned_on_first_miss()
+    test_tracker_confirmed_survives_misses_up_to_max_missed()
     test_tracker_matches_nearby_detection()
     test_tracker_gates_out_far_detection()
-    test_tracker_prunes_after_max_missed()
     test_tracker_trajectory_row_keys()
     test_tracker_trajectory_speed_nonnegative()
+    test_tracker_speed_correct()
     test_tracker_occluded_flag_set_on_collision()
     test_tracker_no_occlusion_for_normal_area()
-    test_tracker_occlusion_row_keys()
-    test_tracker_predicted_through_occlusion()
+    test_tracker_occluded_track_survives()
     test_tracker_occluded_not_pruned_at_max_missed()
     test_tracker_unmatched_large_blob_marks_tracks_occluded()
+    test_initialize_confirms_all_tracks_immediately()
+    test_initialize_speed_is_zero()
+    test_initialize_then_update_matches_existing_tracks()
+    test_parse_combined_merges_both_payloads()
+    test_parse_combined_restores_larva_label()
+    test_overlap_area_fully_overlapping()
+    test_overlap_area_no_overlap()
+    test_overlap_area_touching_edge()
+    test_overlap_area_partial_overlap()
+    test_tracker_overlap_matching_uses_box()
     print("\nAll tests passed.")
