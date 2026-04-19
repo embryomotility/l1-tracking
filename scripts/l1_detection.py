@@ -51,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import matplotlib.pyplot as plt
+import cv2
 from tqdm import tqdm
 import torch
 from torchvision import transforms as T
@@ -61,7 +62,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tracking import (
     path_embryo_rois, path_embryo_masks, path_embryo_labels,
     path_larval_rois, path_larval_masks, path_larval_labels,
-    path_embryo_rois_fixed,
+    path_embryo_rois_fixed, path_embryo_rois_fixed_validation,
 )
 from tracking.aux import path_bf_pointer, setup_logging
 from tracking.detection import load_maskrcnn, predict_detection_bb, plot_boxes_on_image, encode_masks
@@ -339,6 +340,57 @@ def detect_once(
     logger.info(f'Detected {len(boxes)} embryos in frame 0. Saved to {out_path}')
 
 
+def validate_once(
+        data_dir: str,
+        logger: Optional[logging.Logger] = None,
+        **kwargs) -> None:
+    """Load saved fixed embryo ROIs and write an annotated validation image.
+
+    Reads ``processing/embryo/rois_fixed.npy`` and overlays the bounding boxes
+    on frame 0 of the NDTiff grid.  The annotated image is saved to
+    ``validation/embryo_detection_frame0.png``.
+
+    Requires that ``detect_once`` has already been run for this dataset.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+    logger : logging.Logger, optional
+        Logger instance; created automatically if not provided.
+    """
+    if logger is None:
+        logger = setup_logging(data_dir, 'l1-detection-embryo-once')
+
+    rois_path = path_embryo_rois_fixed(data_dir)
+    if not rois_path.exists():
+        raise FileNotFoundError(
+            f'rois_fixed.npy not found at {rois_path}. Run detect_once first.'
+        )
+    boxes = np.load(str(rois_path))
+    logger.info(f'Loaded {len(boxes)} fixed embryo ROIs from {rois_path}')
+
+    grid = NDTiffGrid(path_bf_pointer(data_dir))
+    img = grid[0]
+
+    arr = np.asarray(img)
+    if arr.dtype != np.uint8:
+        arr = (arr / arr.max() * 255).astype(np.uint8) if arr.max() > 0 else arr.astype(np.uint8)
+    display = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+
+    colors = [(0, 255, 0), (0, 0, 255), (255, 0, 0), (0, 255, 255), (255, 0, 255), (255, 255, 0)]
+    for i, box in enumerate(boxes):
+        x1, y1, x2, y2 = box.astype(int)
+        color = colors[i % len(colors)]
+        cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(display, str(i), (x1, y1 - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+
+    out_path = path_embryo_rois_fixed_validation(data_dir)
+    cv2.imwrite(str(out_path), display)
+    logger.info(f'Saved validation image to {out_path}')
+
+
 def validate(
         data_dir: str,
         detector: str,
@@ -528,16 +580,16 @@ if __name__ == '__main__':
     parser.add_argument('--roi_x',
                         dest='roi_x',
                         type=int,
-                        default=80,
+                        default=40,
                         required=False,
-                        help='ROI width in pixels (default: 80)')
+                        help='ROI width in pixels (default: 40)')
 
     parser.add_argument('--roi_y',
                         dest='roi_y',
                         type=int,
-                        default=80,
+                        default=40,
                         required=False,
-                        help='ROI height in pixels (default: 80)')
+                        help='ROI height in pixels (default: 40)')
 
     parser.add_argument('--threshold',
                         dest='threshold',

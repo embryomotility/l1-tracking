@@ -145,10 +145,14 @@ def predict_detection_bb(
     roi_w, roi_h = int(box_dims[0]), int(box_dims[1])
     img_h, img_w = int(img_dims[0]), int(img_dims[1])
 
+    cx = (boxes[:, 0] + boxes[:, 2]) // 2
+    cy = (boxes[:, 1] + boxes[:, 3]) // 2
+
     B = np.zeros((n, 4), dtype=int)
-    B[:, :2] = boxes[:, :2]          # x0, y0 from model prediction
-    B[:, 2] = boxes[:, 0] + roi_w    # x1
-    B[:, 3] = boxes[:, 1] + roi_h    # y1
+    B[:, 0] = cx - roi_w // 2
+    B[:, 1] = cy - roi_h // 2
+    B[:, 2] = B[:, 0] + roi_w
+    B[:, 3] = B[:, 1] + roi_h
 
     # Vectorised boundary clamp
     right_overflow = B[:, 2] >= img_w
@@ -157,6 +161,14 @@ def predict_detection_bb(
     B[right_overflow, 0] = img_w - roi_w
     B[bottom_overflow, 3] = img_h
     B[bottom_overflow, 1] = img_h - roi_h
+
+    # Clamp left/top edges that went negative after centering
+    left_underflow = B[:, 0] < 0
+    top_underflow = B[:, 1] < 0
+    B[left_underflow, 0] = 0
+    B[left_underflow, 2] = roi_w
+    B[top_underflow, 1] = 0
+    B[top_underflow, 3] = roi_h
 
     M = np.zeros((n, roi_h, roi_w), dtype=np.uint8) if masks is not None else None
     if M is not None:

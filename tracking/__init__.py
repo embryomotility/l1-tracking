@@ -26,6 +26,7 @@ DIR_SCHEMA = {
         'flagged_frames':  'processing/flagged_frames.json',
         'embryo_hatch_frames': 'processing/embryo/hatch_frames.json',
         'embryo_rois_fixed': 'processing/embryo/rois_fixed.npy',
+        'embryo_rois_fixed_validation': 'validation/embryo_detection_frame0.png',
         'embryo_rois':     'processing/embryo/rois/rois_{:04d}.npy',
         'embryo_masks':    'processing/embryo/masks/masks_{:04d}.json',
         'embryo_labels':   'processing/embryo/labels/labels_{:04d}.npy',
@@ -109,6 +110,12 @@ def path_embryo_hatch_frames(*args: object) -> str:
 def path_embryo_rois_fixed(*args: object) -> str:
     """Return the path to the fixed embryo ROI array (frame-0 detection only)."""
     return 'embryo_rois_fixed'
+
+
+@path_file
+def path_embryo_rois_fixed_validation(*args: object) -> str:
+    """Return the path to the frame-0 embryo detection validation image."""
+    return 'embryo_rois_fixed_validation'
 
 
 @path_indexed_file
