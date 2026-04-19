@@ -4,8 +4,8 @@
 @description: Runs L1-pipeline detection on bright-field microscopy NDTiff grid
 data using a Mask R-CNN detector.  Two separate detectors are supported:
 
-  embryo  — detects unhatched (label 1) and hatching (label 2) embryos;
-            num_classes=3 (background + 2).
+  embryo  — detects embryos (label 1);
+            num_classes=2 (background + 1).
   larva   — detects free post-hatch L1 worms (label 1);
             num_classes=2 (background + 1).
 
@@ -72,7 +72,7 @@ from pipemanager.imgstruct import NDTiffGrid
 # Per-detector configuration
 _DETECTOR_CFG = {
     'embryo': {
-        'num_classes': 3,
+        'num_classes': 2,
         'path_rois':   path_embryo_rois,
         'path_masks':  path_embryo_masks,
         'path_labels': path_embryo_labels,
