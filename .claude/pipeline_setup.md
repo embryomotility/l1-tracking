@@ -100,6 +100,7 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
 ## Workflow for each dataset
 1. Detect embryos in the first frame using a trained detector.
     - `scripts/l1_detection.py` (mode: `detect_once`) — runs Mask R-CNN embryo detector on frame 0; saves fixed ROI boxes to `processing/embryo/rois_fixed.npy`
+    - `scripts/l1_detection.py` (mode: `validate_once`) — overlays saved ROI boxes on frame 0 and writes `validation/embryo_detection_frame0.png` for visual QC
 2. Manually correct any detection errors in the first frame. 
     - Errors piped to EMOTILITY_ROOT/training/l1/embryo_maskrcnn.
     - `viewer/annotate_embryos.py` — interactive click-to-place ROI tool; saves corrected rois/masks/labels to `processing/embryo/`
