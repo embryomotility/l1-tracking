@@ -9,7 +9,7 @@ to ``<data_dir>/processing/flagged_frames.json``.  The file is also saved
 automatically on quit if there are unsaved changes.
 
 Usage:
-    python viewer/flag_detections.py -d <data_dir> [--background /path/to/bg.npy]
+    python viewer/flag_detections.py -d <data_dir>
 """
 
 import argparse
@@ -27,7 +27,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tracking import path_bf_pointer, path_flagged_frames
 from viewer.tracks import (
     FrameReader,
-    _compute_background,
     _load_detections,
     _make_info_panel,
     _make_keymap_panel,
@@ -53,11 +52,10 @@ KEY_QUIT        = ord("q")
 KEY_TOGGLE_ROIS = ord("r")
 KEY_PREV_FRAME  = ord("j")
 KEY_NEXT_FRAME  = ord("k")
-KEY_TOGGLE_BG   = ord("b")
 KEY_FLAG        = ord("f")
 KEY_SAVE        = ord("s")
 
-KEYMAP_LABEL = "j/k: prev/next  r: ROIs  b: bg-sub  f: flag/unflag  s: save  q: quit"
+KEYMAP_LABEL = "j/k: prev/next  r: ROIs  f: flag/unflag  s: save  q: quit"
 
 COLOR_FLAGGED   = (0, 0, 220)    # red (BGR) for flagged border / text
 BORDER_THICKNESS = 4
@@ -153,7 +151,6 @@ def render_flag_frame(
     boxes: Optional[np.ndarray],
     masks: Optional[np.ndarray],
     labels: Optional[np.ndarray],
-    show_bg: bool,
     is_flagged: bool,
     n_flagged: int,
 ) -> np.ndarray:
@@ -179,8 +176,6 @@ def render_flag_frame(
         Segmentation masks for this frame.
     labels : np.ndarray or None
         Class labels for this frame.
-    show_bg : bool
-        Whether *frame* is the background-subtracted detector input.
     is_flagged : bool
         Whether the current frame is flagged.
     n_flagged : int
@@ -217,9 +212,8 @@ def render_flag_frame(
     # Build info panel with extra flagged-state line.
     panel = np.full((INFO_PANEL_HEIGHT, width, 3), COLOR_BG, dtype=np.uint8)
     h_img, w_img = img_shape
-    bg_tag  = "  [BG-SUB]" if show_bg else ""
     flag_tag = "  [FLAGGED]" if is_flagged else ""
-    line1 = f"Frame: {frame_idx}/{n_frames - 1}  |  Image: {w_img}x{h_img}{bg_tag}{flag_tag}"
+    line1 = f"Frame: {frame_idx}/{n_frames - 1}  |  Image: {w_img}x{h_img}{flag_tag}"
     line2 = (
         f"Detections: {'ON' if show_rois else 'OFF'}"
         + (f"  ({n_dets} found)" if n_dets is not None else "")
@@ -227,7 +221,7 @@ def render_flag_frame(
     )
     cv2.putText(
         panel, line1, (8, 17), FONT, FONT_SCALE,
-        COLOR_FLAGGED if is_flagged else ((0, 200, 255) if show_bg else COLOR_TEXT),
+        COLOR_FLAGGED if is_flagged else COLOR_TEXT,
         FONT_THICKNESS, cv2.LINE_AA,
     )
     cv2.putText(
@@ -257,8 +251,6 @@ def main() -> None:
     )
     parser.add_argument("-d", "--data-dir", dest="data_dir", required=True,
                         help="Root data directory")
-    parser.add_argument("--background", dest="background", default=None,
-                        help="Path to pre-computed background .npy file")
     args = parser.parse_args()
 
     data_dir = args.data_dir
@@ -271,16 +263,7 @@ def main() -> None:
         print(f"Error opening image data: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    if args.background is not None:
-        bg = np.load(args.background).astype(np.float32)
-        print(f"  Loaded background from {args.background}")
-    else:
-        bg = _compute_background(raw_grid)
-
-    bg_grid = NDTiffGrid(bf_path, background=bg)
-
-    reader    = FrameReader(raw_grid)
-    bg_reader = FrameReader(bg_grid)
+    reader = FrameReader(raw_grid)
 
     n_frames  = reader.n_frames
     img_shape = reader.img_shape
@@ -291,7 +274,6 @@ def main() -> None:
 
     frame_idx = 0
     show_rois = True
-    show_bg   = False
     boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
     boxes, masks, labels = _filter_larvae(boxes, masks, labels)
@@ -303,12 +285,10 @@ def main() -> None:
     cv2.namedWindow("flag_detections", cv2.WINDOW_AUTOSIZE)
 
     while True:
-        active_reader = bg_reader if show_bg else reader
         canvas = render_flag_frame(
-            active_reader.get_frame(frame_idx),
+            reader.get_frame(frame_idx),
             scale, frame_idx, n_frames, img_shape,
             show_rois, boxes, masks, labels,
-            show_bg=show_bg,
             is_flagged=(frame_idx in flagged),
             n_flagged=len(flagged),
         )
@@ -322,8 +302,6 @@ def main() -> None:
             break
         elif key == KEY_TOGGLE_ROIS:
             show_rois = not show_rois
-        elif key == KEY_TOGGLE_BG:
-            show_bg = not show_bg
         elif key == KEY_NEXT_FRAME:
             frame_idx = min(frame_idx + 1, n_frames - 1)
             boxes, masks, labels = _filter_larvae(*_load_detections(frame_idx, data_dir))
@@ -341,7 +319,6 @@ def main() -> None:
             dirty = False
 
     reader.close()
-    bg_reader.close()
     cv2.destroyAllWindows()
 
 
