@@ -41,12 +41,14 @@ import sys
 import os
 import argparse
 import json
+import itertools
 from inspect import getmembers, isfunction
 from pathlib import Path
 from typing import Optional
 import logging
 import threading
 import queue
+import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
@@ -190,10 +192,30 @@ def _loader_worker(
             x0, y0 = 0, 0
         return i, _to_tensor(raw), x0, y0
 
+    # Keep at most num_threads*2 futures in flight so completed results
+    # (full image tensors) cannot accumulate unboundedly in RAM while
+    # q.put() blocks waiting for the inference thread to drain the queue.
+    max_inflight = num_threads * 2
+    idx_iter = iter(indices)
+
     with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        futures = {executor.submit(_load, i): i for i in indices}
-        for future in as_completed(futures):
-            q.put(future.result())
+        pending: dict = {}
+        for i in itertools.islice(idx_iter, max_inflight):
+            pending[executor.submit(_load, i)] = i
+
+        while pending:
+            done_set = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED
+            ).done
+            for fut in done_set:
+                del pending[fut]
+                q.put(fut.result())  # blocks if queue full — backpressure to loader
+                try:
+                    i = next(idx_iter)
+                    pending[executor.submit(_load, i)] = i
+                except StopIteration:
+                    pass
+
     q.put(None)  # sentinel — signals the consumer that loading is complete
 
 
