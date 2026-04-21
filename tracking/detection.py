@@ -24,6 +24,41 @@ from torchvision.models.detection.mask_rcnn import MaskRCNNPredictor
 from pycocotools import mask as coco_mask
 
 
+def center_crop_frame(
+    img: np.ndarray,
+    crop_h: int = 300,
+    crop_w: int = 400,
+) -> tuple[np.ndarray, int, int]:
+    """Crop a grayscale frame to a centered (crop_h × crop_w) region.
+
+    The crop origin is derived from image dimensions:
+        y0 = (H - crop_h) // 2
+        x0 = (W - crop_w) // 2
+
+    Parameters
+    ----------
+    img : np.ndarray
+        Uint8 grayscale image with shape ``(H, W)``.
+    crop_h : int
+        Height of the output crop in pixels (default 300).
+    crop_w : int
+        Width of the output crop in pixels (default 400).
+
+    Returns
+    -------
+    cropped : np.ndarray
+        Cropped image with shape ``(crop_h, crop_w)``.
+    x0 : int
+        Horizontal offset of the crop origin in full-image coordinates.
+    y0 : int
+        Vertical offset of the crop origin in full-image coordinates.
+    """
+    H, W = img.shape
+    y0 = (H - crop_h) // 2
+    x0 = (W - crop_w) // 2
+    return img[y0:y0 + crop_h, x0:x0 + crop_w], x0, y0
+
+
 def load_maskrcnn(
     model_path: str | Path,
     num_classes: int = 3,
@@ -96,13 +131,15 @@ def predict_detection_bb(
     threshold: float,
     box_dims: tuple[int, int],
     img_dims: tuple[int, int],
+    nms_iou_threshold: float = 0.3,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Post-process a Mask R-CNN prediction into fixed-size ROI boxes and masks.
 
     Filters detections by *threshold*, recentres each box to a fixed
     ``(box_dims[0], box_dims[1])`` window around the detection centre,
-    clamps boxes to the image boundary, and crops the corresponding mask
-    region.
+    clamps boxes to the image boundary, crops the corresponding mask region,
+    and applies greedy IoU-based NMS on the fixed-size boxes to suppress
+    duplicate detections of the same object.
 
     Parameters
     ----------
@@ -115,6 +152,11 @@ def predict_detection_bb(
         ``(width, height)`` of the fixed ROI window in pixels.
     img_dims : tuple[int, int]
         ``(H, W)`` of the source image; used to clamp boxes.
+    nms_iou_threshold : float
+        IoU threshold for suppressing duplicate fixed-size boxes (default
+        0.3).  Detections are already score-sorted by Mask R-CNN; a box is
+        suppressed if its IoU with any previously kept box exceeds this value.
+        Set to 1.0 to disable.
 
     Returns
     -------
@@ -169,6 +211,29 @@ def predict_detection_bb(
     B[left_underflow, 2] = roi_w
     B[top_underflow, 1] = 0
     B[top_underflow, 3] = roi_h
+
+    # Greedy NMS on fixed-size boxes to remove duplicates for the same object.
+    # Mask R-CNN returns detections score-sorted, so earlier boxes are higher
+    # confidence and are preferred.
+    if n > 1 and nms_iou_threshold < 1.0:
+        bt = torch.tensor(B, dtype=torch.float32)
+        iou = torchvision.ops.box_iou(bt, bt).numpy()
+        kept = []
+        suppressed = np.zeros(n, dtype=bool)
+        for i in range(n):
+            if suppressed[i]:
+                continue
+            kept.append(i)
+            for j in range(i + 1, n):
+                if iou[i, j] > nms_iou_threshold:
+                    suppressed[j] = True
+        kept = np.array(kept, dtype=int)
+        B = B[kept]
+        if masks is not None:
+            masks = masks[kept]
+        if labels is not None:
+            labels = labels[kept]
+        n = len(kept)
 
     M = np.zeros((n, roi_h, roi_w), dtype=np.uint8) if masks is not None else None
     if M is not None:

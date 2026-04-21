@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tracking.detection import load_maskrcnn, predict_detection_bb, encode_masks, decode_masks
+from tracking.detection import load_maskrcnn, predict_detection_bb, encode_masks, decode_masks, center_crop_frame
 
 
 # ---------------------------------------------------------------------------
@@ -189,3 +189,145 @@ def test_encode_masks_fortran_contiguous_input() -> None:
     masks = np.ascontiguousarray(np.ones((2, 10, 10), dtype=np.uint8))
     rles = encode_masks(masks)
     assert len(rles) == 2
+
+
+# ---------------------------------------------------------------------------
+# center_crop_frame
+# ---------------------------------------------------------------------------
+
+def test_center_crop_frame_output_shape() -> None:
+    """Cropped array must have exactly (crop_h, crop_w) shape."""
+    img = np.zeros((500, 600), dtype=np.uint8)
+    cropped, x0, y0 = center_crop_frame(img, crop_h=300, crop_w=400)
+    assert cropped.shape == (300, 400)
+
+
+def test_center_crop_frame_offsets_even() -> None:
+    """Offsets must be (W-crop_w)//2 and (H-crop_h)//2 for even-remainder images."""
+    img = np.zeros((500, 600), dtype=np.uint8)
+    _, x0, y0 = center_crop_frame(img, crop_h=300, crop_w=400)
+    assert x0 == (600 - 400) // 2   # 100
+    assert y0 == (500 - 300) // 2   # 100
+
+
+def test_center_crop_frame_offsets_odd_remainder() -> None:
+    """Offsets use floor division when remainder is odd."""
+    img = np.zeros((501, 601), dtype=np.uint8)
+    _, x0, y0 = center_crop_frame(img, crop_h=300, crop_w=400)
+    assert x0 == (601 - 400) // 2   # 100
+    assert y0 == (501 - 300) // 2   # 100
+
+
+def test_center_crop_frame_content_matches_slice() -> None:
+    """Cropped content must equal the manual numpy slice."""
+    rng = np.random.default_rng(0)
+    img = rng.integers(0, 256, (500, 600), dtype=np.uint8)
+    crop_h, crop_w = 300, 400
+    cropped, x0, y0 = center_crop_frame(img, crop_h=crop_h, crop_w=crop_w)
+    expected = img[y0:y0 + crop_h, x0:x0 + crop_w]
+    np.testing.assert_array_equal(cropped, expected)
+
+
+def test_center_crop_frame_coordinate_roundtrip() -> None:
+    """Adding (x0, y0) to crop-space box columns must recover full-image coords."""
+    img = np.zeros((500, 600), dtype=np.uint8)
+    crop_h, crop_w = 300, 400
+    _, x0, y0 = center_crop_frame(img, crop_h=crop_h, crop_w=crop_w)
+
+    # A box near the centre of the crop, in crop-space
+    crop_box = np.array([[50, 60, 130, 140]], dtype=np.int32)
+    full_box = crop_box.copy()
+    full_box[:, [0, 2]] += x0
+    full_box[:, [1, 3]] += y0
+
+    assert full_box[0, 0] == 50 + x0
+    assert full_box[0, 1] == 60 + y0
+    assert full_box[0, 2] == 130 + x0
+    assert full_box[0, 3] == 140 + y0
+
+
+# ---------------------------------------------------------------------------
+# predict_detection_bb — duplicate suppression (NMS on fixed-size boxes)
+# ---------------------------------------------------------------------------
+
+def _make_pred_at(
+    centers: list[tuple[int, int]],
+    scores: list[float],
+    img_h: int = 300,
+    img_w: int = 300,
+    box_half: int = 20,
+) -> dict:
+    """Build a pred dict with boxes centred at each (cx, cy) in *centers*."""
+    n = len(centers)
+    boxes = torch.zeros((n, 4))
+    masks = torch.zeros((n, 1, img_h, img_w))
+    for i, (cx, cy) in enumerate(centers):
+        x0, y0 = cx - box_half, cy - box_half
+        x1, y1 = cx + box_half, cy + box_half
+        boxes[i] = torch.tensor([float(x0), float(y0), float(x1), float(y1)])
+        masks[i, 0, y0:y1, x0:x1] = 1.0
+    return {
+        'scores': torch.tensor(scores, dtype=torch.float32),
+        'boxes':  boxes,
+        'masks':  masks,
+        'labels': torch.ones(n, dtype=torch.int64),
+    }
+
+
+def test_predict_detection_bb_suppresses_duplicate_boxes() -> None:
+    """Two detections at the same centre must be reduced to one after NMS."""
+    pred = _make_pred_at(
+        centers=[(100, 100), (101, 101)],  # nearly identical centres
+        scores=[0.9, 0.85],
+    )
+    boxes, masks, labels = predict_detection_bb(
+        pred, threshold=0.5, box_dims=(40, 40), img_dims=(300, 300),
+        nms_iou_threshold=0.3,
+    )
+    assert boxes.shape[0] == 1, 'Overlapping duplicate should be suppressed to 1'
+    assert masks.shape[0] == 1
+    assert labels.shape[0] == 1
+
+
+def test_predict_detection_bb_keeps_well_separated_boxes() -> None:
+    """Two detections far apart must both survive NMS."""
+    pred = _make_pred_at(
+        centers=[(50, 50), (200, 200)],  # centres ~212 px apart
+        scores=[0.9, 0.85],
+    )
+    boxes, masks, labels = predict_detection_bb(
+        pred, threshold=0.5, box_dims=(40, 40), img_dims=(300, 300),
+        nms_iou_threshold=0.3,
+    )
+    assert boxes.shape[0] == 2, 'Separated detections should both be kept'
+
+
+def test_predict_detection_bb_nms_prefers_higher_score() -> None:
+    """NMS must keep the higher-scoring box when suppressing a duplicate."""
+    pred = _make_pred_at(
+        centers=[(100, 100), (102, 102)],
+        scores=[0.9, 0.6],
+    )
+    boxes, masks, labels = predict_detection_bb(
+        pred, threshold=0.5, box_dims=(40, 40), img_dims=(300, 300),
+        nms_iou_threshold=0.3,
+    )
+    # The kept box centre should be near (100, 100), not (102, 102)
+    assert boxes.shape[0] == 1
+    cx = (boxes[0, 0] + boxes[0, 2]) // 2
+    cy = (boxes[0, 1] + boxes[0, 3]) // 2
+    assert abs(int(cx) - 100) <= 1
+    assert abs(int(cy) - 100) <= 1
+
+
+def test_predict_detection_bb_nms_disabled_at_1() -> None:
+    """Setting nms_iou_threshold=1.0 must disable suppression entirely."""
+    pred = _make_pred_at(
+        centers=[(100, 100), (100, 100)],  # identical boxes
+        scores=[0.9, 0.85],
+    )
+    boxes, masks, labels = predict_detection_bb(
+        pred, threshold=0.5, box_dims=(40, 40), img_dims=(300, 300),
+        nms_iou_threshold=1.0,
+    )
+    assert boxes.shape[0] == 2, 'NMS disabled — both boxes should be kept'

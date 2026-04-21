@@ -65,7 +65,7 @@ from tracking import (
     path_embryo_rois_fixed, path_embryo_rois_fixed_validation,
 )
 from tracking.aux import path_bf_pointer, setup_logging
-from tracking.detection import load_maskrcnn, predict_detection_bb, plot_boxes_on_image, encode_masks
+from tracking.detection import load_maskrcnn, predict_detection_bb, plot_boxes_on_image, encode_masks, center_crop_frame
 
 from pipemanager.imgstruct import NDTiffGrid
 
@@ -150,14 +150,21 @@ def _loader_worker(
         indices: list,
         q: queue.Queue,
         num_threads: int = 4,
+        crop_h: int = 0,
+        crop_w: int = 0,
 ) -> None:
-    """Load frames from *grid* concurrently and push ``(idx, tensor)`` pairs to *q*.
+    """Load frames from *grid* concurrently and push ``(idx, tensor, x0, y0)`` tuples to *q*.
 
     Uses a ``ThreadPoolExecutor`` to issue multiple tile reads in parallel,
     overlapping network round-trips across frames.  Frames are enqueued as
     soon as they finish loading (out-of-order delivery is fine because
     detection and saving are per-frame independent).  Pushes ``None`` as a
     sentinel after all frames have been enqueued.
+
+    When *crop_h* and *crop_w* are both non-zero the raw frame is cropped to
+    a centered ``(crop_h × crop_w)`` region before tensor conversion; the crop
+    origin ``(x0, y0)`` is included in each enqueued tuple so the consumer
+    can translate detected boxes back to full-image coordinates.
 
     Parameters
     ----------
@@ -170,9 +177,18 @@ def _loader_worker(
         how many pre-loaded tensors can be buffered before the loader blocks.
     num_threads : int
         Number of concurrent loader threads (default 4).
+    crop_h : int
+        Center-crop height in pixels; 0 disables cropping (default 0).
+    crop_w : int
+        Center-crop width in pixels; 0 disables cropping (default 0).
     """
-    def _load(i: int):
-        return i, _to_tensor(grid[i])
+    def _load(i: int) -> tuple[int, torch.Tensor, int, int]:
+        raw = grid[i]
+        if crop_h > 0 and crop_w > 0:
+            raw, x0, y0 = center_crop_frame(raw, crop_h, crop_w)
+        else:
+            x0, y0 = 0, 0
+        return i, _to_tensor(raw), x0, y0
 
     with ThreadPoolExecutor(max_workers=num_threads) as executor:
         futures = {executor.submit(_load, i): i for i in indices}
@@ -189,6 +205,8 @@ def detect(
         roi_y: int,
         threshold: float = 0.5,
         load_threads: int = 4,
+        crop_h: int = 0,
+        crop_w: int = 0,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Run Mask R-CNN detection over all frames and save per-frame results.
@@ -200,6 +218,10 @@ def detect(
 
     * embryo: ``<data_dir>/processing/embryo/{rois,masks,labels}/``
     * larva:  ``<data_dir>/processing/larval/{rois,masks,labels}/``
+
+    When *crop_h* and *crop_w* are both non-zero each frame is center-cropped
+    before inference and detected box coordinates are translated back to
+    full-image space before saving.
 
     Parameters
     ----------
@@ -219,6 +241,10 @@ def detect(
         Number of concurrent frame loader threads (default 4).  Increase to
         better utilise available network bandwidth when reading from a remote
         drive.
+    crop_h : int
+        Center-crop height in pixels; 0 disables cropping (default 0).
+    crop_w : int
+        Center-crop width in pixels; 0 disables cropping (default 0).
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
@@ -244,12 +270,15 @@ def detect(
     )
 
     box_dims = (roi_x, roi_y)
-    img_dims = grid.array_shape()
+    img_dims = (crop_h, crop_w) if (crop_h > 0 and crop_w > 0) else grid.array_shape()
+    if crop_h > 0 and crop_w > 0:
+        logger.info(f'Center crop enabled: {crop_h}×{crop_w} (inference in crop-space; boxes saved in full-image space)')
 
     load_q: queue.Queue = queue.Queue(maxsize=load_threads * 8)
     loader = threading.Thread(
         target=_loader_worker,
         args=(grid, list(range(n_frames)), load_q, load_threads),
+        kwargs={'crop_h': crop_h, 'crop_w': crop_w},
         daemon=True,
     )
     loader.start()
@@ -267,11 +296,14 @@ def detect(
             item = load_q.get()
             if item is None:
                 break
-            i, tensor = item
+            i, tensor, x0, y0 = item
             tensor = tensor.to(device)
             with torch.no_grad():
                 pred = model([tensor])[0]
             boxes, masks, labels = predict_detection_bb(pred, threshold, box_dims, img_dims)
+            if x0 != 0 or y0 != 0:
+                boxes[:, [0, 2]] += x0
+                boxes[:, [1, 3]] += y0
             save_q.put((i, boxes, masks, labels, data_dir))
             pbar.update(1)
 
@@ -287,6 +319,8 @@ def detect_once(
         roi_x: int,
         roi_y: int,
         threshold: float = 0.5,
+        crop_h: int = 0,
+        crop_w: int = 0,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Run embryo detection on frame 0 only and save fixed ROI boxes.
@@ -295,6 +329,10 @@ def detect_once(
     the first frame is sufficient.  The resulting N×4 bounding-box array
     is saved to ``<data_dir>/processing/embryo/rois_fixed.npy`` and
     reused by downstream scripts for all time points.
+
+    When *crop_h* and *crop_w* are both non-zero frame 0 is center-cropped
+    before inference and detected box coordinates are translated back to
+    full-image space before saving.
 
     Parameters
     ----------
@@ -308,6 +346,10 @@ def detect_once(
         ROI height in pixels.
     threshold : float
         Detection confidence threshold (default 0.5).
+    crop_h : int
+        Center-crop height in pixels; 0 disables cropping (default 0).
+    crop_w : int
+        Center-crop width in pixels; 0 disables cropping (default 0).
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
@@ -315,8 +357,7 @@ def detect_once(
         logger = setup_logging(data_dir, 'l1-detection-embryo-once')
 
     grid = NDTiffGrid(path_bf_pointer(data_dir))
-    img_dims = grid.array_shape()
-    logger.info(f'Loaded NDTiffGrid: {grid.sequence_size()} frames, shape {img_dims}')
+    logger.info(f'Loaded NDTiffGrid: {grid.sequence_size()} frames, shape {grid.array_shape()}')
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     logger.info(f'Using device: {device}')
@@ -330,11 +371,24 @@ def detect_once(
         box_detections_per_img=20,
     )
 
-    tensor = _to_tensor(grid[0]).to(device)
+    raw = grid[0]
+    if crop_h > 0 and crop_w > 0:
+        raw, x0, y0 = center_crop_frame(raw, crop_h, crop_w)
+        img_dims = (crop_h, crop_w)
+        logger.info(f'Center crop enabled: {crop_h}×{crop_w}')
+    else:
+        x0, y0 = 0, 0
+        img_dims = grid.array_shape()
+
+    tensor = _to_tensor(raw).to(device)
     with torch.no_grad():
         pred = model([tensor])[0]
 
     boxes, _, _ = predict_detection_bb(pred, threshold, (roi_x, roi_y), img_dims)
+    if x0 != 0 or y0 != 0:
+        boxes[:, [0, 2]] += x0
+        boxes[:, [1, 3]] += y0
+
     out_path = path_embryo_rois_fixed(data_dir)
     np.save(str(out_path), boxes)
     logger.info(f'Detected {len(boxes)} embryos in frame 0. Saved to {out_path}')
@@ -342,6 +396,8 @@ def detect_once(
 
 def validate_once(
         data_dir: str,
+        crop_h: int = 0,
+        crop_w: int = 0,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Load saved fixed embryo ROIs and write an annotated validation image.
@@ -350,12 +406,20 @@ def validate_once(
     on frame 0 of the NDTiff grid.  The annotated image is saved to
     ``validation/embryo_detection_frame0.png``.
 
+    When *crop_h* and *crop_w* are non-zero a white rectangle marking the crop
+    region is drawn on the full-frame image for visual verification.
+
     Requires that ``detect_once`` has already been run for this dataset.
 
     Parameters
     ----------
     data_dir : str
         Root data directory.
+    crop_h : int
+        Center-crop height passed to ``detect_once``; used only to draw the
+        crop region on the validation image (default 0 = no rectangle).
+    crop_w : int
+        Center-crop width passed to ``detect_once`` (default 0).
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
@@ -377,6 +441,14 @@ def validate_once(
     if arr.dtype != np.uint8:
         arr = (arr / arr.max() * 255).astype(np.uint8) if arr.max() > 0 else arr.astype(np.uint8)
     display = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+
+    if crop_h > 0 and crop_w > 0:
+        H, W = arr.shape
+        cy0 = (H - crop_h) // 2
+        cx0 = (W - crop_w) // 2
+        cv2.rectangle(display, (cx0, cy0), (cx0 + crop_w, cy0 + crop_h), (255, 255, 255), 2)
+        cv2.putText(display, 'crop region', (cx0 + 4, cy0 + 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
 
     colors = [(0, 255, 0), (0, 0, 255), (255, 0, 0), (0, 255, 255), (255, 0, 255), (255, 255, 0)]
     for i, box in enumerate(boxes):
@@ -447,6 +519,8 @@ def parallel_detect(
         job_id: int = 0,
         num_jobs: int = 1,
         load_threads: int = 4,
+        crop_h: int = 0,
+        crop_w: int = 0,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Run detection on a chunk of frames identified by *job_id* / *num_jobs*.
@@ -454,6 +528,10 @@ def parallel_detect(
     Splits the full frame range into *num_jobs* chunks and processes only
     chunk *job_id* (0-indexed).  Intended for parallel execution across
     multiple processes or cluster jobs.
+
+    When *crop_h* and *crop_w* are both non-zero each frame is center-cropped
+    before inference and detected box coordinates are translated back to
+    full-image space before saving.
 
     Parameters
     ----------
@@ -475,6 +553,10 @@ def parallel_detect(
         Total number of chunks (default 1).
     load_threads : int
         Number of concurrent frame loader threads (default 4).
+    crop_h : int
+        Center-crop height in pixels; 0 disables cropping (default 0).
+    crop_w : int
+        Center-crop width in pixels; 0 disables cropping (default 0).
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
@@ -506,12 +588,15 @@ def parallel_detect(
         box_detections_per_img=20,
     )
     box_dims = (roi_x, roi_y)
-    img_dims = grid.array_shape()
+    img_dims = (crop_h, crop_w) if (crop_h > 0 and crop_w > 0) else grid.array_shape()
+    if crop_h > 0 and crop_w > 0:
+        logger.info(f'Center crop enabled: {crop_h}×{crop_w}')
 
     load_q: queue.Queue = queue.Queue(maxsize=load_threads * 8)
     loader = threading.Thread(
         target=_loader_worker,
         args=(grid, chunk, load_q, load_threads),
+        kwargs={'crop_h': crop_h, 'crop_w': crop_w},
         daemon=True,
     )
     loader.start()
@@ -529,11 +614,14 @@ def parallel_detect(
             item = load_q.get()
             if item is None:
                 break
-            i, tensor = item
+            i, tensor, x0, y0 = item
             tensor = tensor.to(device)
             with torch.no_grad():
                 pred = model([tensor])[0]
             boxes, masks, labels = predict_detection_bb(pred, threshold, box_dims, img_dims)
+            if x0 != 0 or y0 != 0:
+                boxes[:, [0, 2]] += x0
+                boxes[:, [1, 3]] += y0
             save_q.put((i, boxes, masks, labels, data_dir))
             pbar.update(1)
 
@@ -618,6 +706,20 @@ if __name__ == '__main__':
                         default=4,
                         required=False,
                         help='Number of parallel frame loader threads (default: 4)')
+
+    parser.add_argument('--crop_h',
+                        dest='crop_h',
+                        type=int,
+                        default=0,
+                        required=False,
+                        help='Center-crop height in pixels before inference (0 = no crop, default: 0)')
+
+    parser.add_argument('--crop_w',
+                        dest='crop_w',
+                        type=int,
+                        default=0,
+                        required=False,
+                        help='Center-crop width in pixels before inference (0 = no crop, default: 0)')
 
     args = parser.parse_args()
     MODES[args.mode](**vars(args))

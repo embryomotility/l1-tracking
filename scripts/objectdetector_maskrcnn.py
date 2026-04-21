@@ -34,17 +34,29 @@ from torchvision.transforms.v2 import functional as F
 
 from embryo_detection import cfg_parse
 from embryo_detection.dataloader.data_ptrs import DPtrPath
-from tracking.detection import decode_masks_list
+from tracking.detection import decode_masks_list, center_crop_frame
 
 ## Modify as needed
 from embryo_detection.pretrained import mask_faster_rcnn as pretrained_model
 
 class ImageDataset(torch.utils.data.Dataset):
-    def __init__(self,x_ptr:DPtrPath,y_ptr:DPtrPath,transforms=None):
+    def __init__(self, x_ptr: DPtrPath, y_ptr: DPtrPath, transforms=None,
+                 crop_h: int = 0, crop_w: int = 0):
+        """Create an ImageDataset.
+
+        Args:
+            x_ptr: Pointer to input image .npy files.
+            y_ptr: Pointer to annotation JSON files.
+            transforms: Optional torchvision transform pipeline.
+            crop_h: Center-crop height in pixels; 0 disables cropping (default 0).
+            crop_w: Center-crop width in pixels; 0 disables cropping (default 0).
+        """
         self.x_ptr = x_ptr
         self.y_ptr = y_ptr
         self.transforms = transforms
-    
+        self.crop_h = crop_h
+        self.crop_w = crop_w
+
     def __getitem__(self, idx: int):
         """Load one (image, target) pair from disk.
 
@@ -59,6 +71,10 @@ class ImageDataset(torch.utils.data.Dataset):
         (box_h × box_w); it is placed into a full-frame canvas at the
         corresponding box coordinates before being handed to the model.
 
+        When crop_h and crop_w are non-zero the raw frame is center-cropped and
+        annotation boxes are translated to crop-space; boxes whose center falls
+        outside the crop are discarded.
+
         Args:
             idx: Dataset index.
 
@@ -67,9 +83,15 @@ class ImageDataset(torch.utils.data.Dataset):
             Mask R-CNN.
         """
         raw = np.load(self.x_ptr[idx])           # (H, W) uint8
+
+        if self.crop_h > 0 and self.crop_w > 0:
+            raw, x0, y0 = center_crop_frame(raw, self.crop_h, self.crop_w)
+        else:
+            x0, y0 = 0, 0
+
         # Model expects (C, H, W); replicate grayscale to 3 channels
-        img = np.stack([raw, raw, raw], axis=0)   # (3, H, W)
         H, W = raw.shape
+        img = np.stack([raw, raw, raw], axis=0)   # (3, H, W)
 
         with open(self.y_ptr[idx]) as f:
             ann = json.load(f)
@@ -77,6 +99,20 @@ class ImageDataset(torch.utils.data.Dataset):
         boxes_list  = ann.get("boxes",  [])
         labels_list = ann.get("labels", [])
         rles        = ann.get("masks",  [])
+
+        if x0 != 0 or y0 != 0:
+            raw_boxes = boxes_list
+            inside = [
+                i for i, b in enumerate(raw_boxes)
+                if 0 <= (b[0] + b[2]) / 2 - x0 < W and 0 <= (b[1] + b[3]) / 2 - y0 < H
+            ]
+            boxes_list  = [
+                [max(0., raw_boxes[i][0] - x0), max(0., raw_boxes[i][1] - y0),
+                 min(float(W), raw_boxes[i][2] - x0), min(float(H), raw_boxes[i][3] - y0)]
+                for i in inside
+            ]
+            labels_list = [labels_list[i] for i in inside]
+            rles        = [rles[i]        for i in inside]
 
         # Decode per-instance variable-size masks and compose full-frame canvases
         decoded = decode_masks_list(rles)
@@ -215,13 +251,18 @@ def train(args):
     transform      = get_train_transform(use_augmentation=args.augment)
     transform_test = get_test_transform()
 
+    crop_h = cfg.getint('preprocessing', 'crop_h', fallback=0)
+    crop_w = cfg.getint('preprocessing', 'crop_w', fallback=0)
+
     dataset = ImageDataset(DPtrPath(cfg_parse.train_x(cfg)),
                            DPtrPath(cfg_parse.train_y(cfg)),
-                           transforms=transform)
+                           transforms=transform,
+                           crop_h=crop_h, crop_w=crop_w)
 
     dataset_test = ImageDataset(DPtrPath(cfg_parse.test_x(cfg)),
                                 DPtrPath(cfg_parse.test_y(cfg)),
-                                transforms=transform_test)
+                                transforms=transform_test,
+                                crop_h=crop_h, crop_w=crop_w)
 
     num_classes = cfg_parse.num_classes(cfg)
     model = pretrained_model(num_classes)

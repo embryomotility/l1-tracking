@@ -13,7 +13,6 @@ ROIs defined at a given frame are carried forward to all subsequent frames.
 - ``t`` — toggle mask overlays.
 - ``d`` — toggle delete mode (click near a box to remove it from that frame onward).
 - ``h`` — toggle hatch mode (click near a box to mark ``hatching_at_frame``).
-- ``b`` — toggle background-subtracted view.
 - ``s`` — save.
 - ``q`` / Esc — quit (autosaves if dirty).
 
@@ -27,8 +26,7 @@ These are **separate** from the combined tracking pipeline files and form the
 training dataset for the dedicated embryo detector.
 
 Usage:
-    python viewer/annotate_embryos.py -d <data_dir> [--background /path/to/bg.npy]
-                                      [--roi-size 80] [--zoom 2.0]
+    python viewer/annotate_embryos.py -d <data_dir> [--roi-size 80] [--zoom 2.0]
 """
 
 import argparse
@@ -49,11 +47,11 @@ from tracking import (
     path_embryo_labels,
     path_embryo_masks,
     path_embryo_rois,
+    path_embryo_rois_fixed,
 )
 from tracking.detection import encode_masks_list, tighten_boxes
 from viewer.tracks import (
     FrameReader,
-    _compute_background,
     _normalize_frame,
     COLOR_BG,
     COLOR_TEXT,
@@ -73,7 +71,6 @@ from pipemanager.imgstruct import NDTiffGrid
 KEY_QUIT         = ord("q")
 KEY_PREV_FRAME   = ord("j")
 KEY_NEXT_FRAME   = ord("k")
-KEY_TOGGLE_BG    = ord("b")
 KEY_TOGGLE_MASKS = ord("t")
 KEY_TOGGLE_ROIS  = ord("r")
 KEY_DELETE_MODE  = ord("d")
@@ -83,7 +80,7 @@ KEY_SAVE         = ord("s")
 DRAG_THRESHOLD = 8   # display px; below this a drag is treated as a click
 
 KEYMAP_LABEL = (
-    "j/k: prev/next  r: rois  t: masks  b: bg-sub  d: delete  h: hatch mode  s: save  q: quit"
+    "j/k: prev/next  r: rois  t: masks  d: delete  h: hatch mode  s: save  q: quit"
 )
 
 # Cyan colour for unhatched ROI rectangles (BGR).
@@ -303,6 +300,82 @@ def _auto_threshold_roi(
         return np.ones_like(gray, dtype=np.uint8)
     _, mask = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     return mask.astype(np.uint8)
+
+def _load_rois_fixed(
+    data_dir: str,
+    frame0: np.ndarray,
+    img_h: int,
+    img_w: int,
+) -> list[EmbryoROI]:
+    """Load fixed embryo ROIs from ``detect_once`` output and seed annotations.
+
+    Reads ``processing/embryo/rois_fixed.npy`` (written by
+    ``l1_detection.py detect_once``) and converts each N×4 ``[x1,y1,x2,y2]``
+    box into an :class:`EmbryoROI` with ``created_at_frame=0`` and an
+    auto-computed Otsu mask.  Returns an empty list if the file does not exist.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+    frame0 : np.ndarray
+        Full-resolution frame 0 used for Otsu mask computation.
+    img_h : int
+        Full-resolution image height (for clamping).
+    img_w : int
+        Full-resolution image width (for clamping).
+
+    Returns
+    -------
+    list of EmbryoROI
+        One ROI per detected embryo, or empty list if file absent.
+    """
+    rois_path = path_embryo_rois_fixed(data_dir)
+    if not rois_path.exists():
+        return []
+
+    # Restore previously saved hatching_at_frame values if present.
+    hatch_path = path_embryo_hatch_frames(data_dir)
+    saved_hatch: dict[int, int | None] = {}
+    if hatch_path.exists():
+        import json as _json
+        with open(str(hatch_path)) as _fh:
+            for entry in _json.load(_fh):
+                saved_hatch[entry['roi_id']] = entry.get('hatching_at_frame')
+
+    boxes = np.load(str(rois_path))
+    rois: list[EmbryoROI] = []
+    for box in boxes:
+        x1, y1, x2, y2 = (
+            int(max(0, box[0])), int(max(0, box[1])),
+            int(min(img_w, box[2])), int(min(img_h, box[3])),
+        )
+        if x2 <= x1 or y2 <= y1:
+            continue
+        roi = EmbryoROI(
+            x1_full=x1, y1_full=y1,
+            x2_full=x2, y2_full=y2,
+            created_at_frame=0,
+        )
+        roi.mask = _auto_threshold_roi(frame0, x1, y1, x2, y2)
+        if roi.mask is not None and roi.mask.any():
+            tight = tighten_boxes(
+                np.array([[x1, y1, x2, y2]], dtype=np.int32),
+                roi.mask[np.newaxis],
+            )[0]
+            tx1, ty1, tx2, ty2 = (int(tight[0]), int(tight[1]),
+                                   int(tight[2]), int(tight[3]))
+            rel_y0 = ty1 - y1
+            rel_x0 = tx1 - x1
+            roi.mask = roi.mask[rel_y0:rel_y0 + (ty2 - ty1),
+                                 rel_x0:rel_x0 + (tx2 - tx1)]
+            roi.x1_full, roi.y1_full = tx1, ty1
+            roi.x2_full, roi.y2_full = tx2, ty2
+        roi_id = len(rois)
+        roi.hatching_at_frame = saved_hatch.get(roi_id)
+        rois.append(roi)
+    return rois
+
 
 # ---------------------------------------------------------------------------
 # Mouse callback
@@ -578,7 +651,6 @@ def render_annotate_frame(
     delete_mode: bool,
     hatch_mode: bool,
     dirty: bool,
-    show_bg: bool = False,
     show_rois: bool = True,
     show_masks: bool = True,
     drag_start: Optional[tuple[int, int]] = None,
@@ -606,8 +678,6 @@ def render_annotate_frame(
         Whether hatch mode is active.
     dirty : bool
         Whether there are unsaved changes (shown in info panel).
-    show_bg : bool
-        Whether *frame* is the background-subtracted detector input.
     show_rois : bool
         Whether to draw ROI boxes and mask fills.
     show_masks : bool
@@ -643,7 +713,6 @@ def render_annotate_frame(
 
     # Info panel.
     panel = np.full((INFO_PANEL_HEIGHT, width, 3), COLOR_BG, dtype=np.uint8)
-    bg_tag    = "  [BG-SUB]" if show_bg else ""
     if delete_mode:
         mode_tag = "  [DELETE MODE]"
     elif hatch_mode:
@@ -651,7 +720,7 @@ def render_annotate_frame(
     else:
         mode_tag = ""
     dirty_tag = "  *" if dirty else ""
-    line1 = f"Frame: {frame_idx}/{n_frames - 1}  |  Image: {img_w}x{img_h}{bg_tag}{mode_tag}{dirty_tag}"
+    line1 = f"Frame: {frame_idx}/{n_frames - 1}  |  Image: {img_w}x{img_h}{mode_tag}{dirty_tag}"
     rois_tag  = "ON" if show_rois  else "OFF"
     masks_tag = "ON" if show_masks else "OFF"
     line2 = f"Manual ROIs: {len(manual_rois)}  |  ROIs: {rois_tag}  |  Masks: {masks_tag}"
@@ -659,8 +728,6 @@ def render_annotate_frame(
         line1_color = COLOR_DELETE
     elif hatch_mode:
         line1_color = COLOR_HATCH
-    elif show_bg:
-        line1_color = (0, 200, 255)
     else:
         line1_color = COLOR_TEXT
     cv2.putText(
@@ -791,8 +858,6 @@ def main() -> None:
     )
     parser.add_argument("-d", "--data-dir", dest="data_dir", required=True,
                         help="Root data directory")
-    parser.add_argument("--background", dest="background", default=None,
-                        help="Path to pre-computed background .npy file")
     parser.add_argument("--roi-size", dest="roi_size", type=int, default=80,
                         help="ROI side length in pixels for click-placed boxes (default: 80)")
     parser.add_argument("--zoom", dest="zoom", type=float, default=2.0,
@@ -810,16 +875,7 @@ def main() -> None:
         print(f"Error opening image data: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    if args.background is not None:
-        bg = np.load(args.background).astype(np.float32)
-        print(f"  Loaded background from {args.background}")
-    else:
-        bg = _compute_background(raw_grid)
-
-    bg_grid = NDTiffGrid(bf_path, background=bg)
-
-    reader    = FrameReader(raw_grid)
-    bg_reader = FrameReader(bg_grid)
+    reader = FrameReader(raw_grid)
 
     n_frames  = reader.n_frames
     img_shape = reader.img_shape   # (H, W)
@@ -831,10 +887,16 @@ def main() -> None:
     print(f"  Display scale: {scale:.3f}x (zoom={args.zoom}, base={base_scale:.3f})")
 
     frame_idx = 0
-    show_bg   = False
-
     state = AnnotationState(scale=scale, img_h=img_h, img_w=img_w)
     state.current_frame = reader.get_frame(frame_idx)
+
+    preloaded = _load_rois_fixed(data_dir, state.current_frame, img_h, img_w)
+    if preloaded:
+        state.rois = preloaded
+        state.dirty = True
+        print(f"  Loaded {len(preloaded)} fixed embryo ROIs from rois_fixed.npy")
+    else:
+        print("  No rois_fixed.npy found — starting with empty annotations.")
 
     cv2.namedWindow("annotate_embryos", cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback("annotate_embryos", _make_mouse_cb(state, roi_half=roi_half))
@@ -843,12 +905,10 @@ def main() -> None:
         state.frame_idx = frame_idx
         rois_now = active_rois(state.rois, frame_idx)
 
-        active_reader = bg_reader if show_bg else reader
         canvas = render_annotate_frame(
-            active_reader.get_frame(frame_idx) if show_bg else state.current_frame,
+            state.current_frame,
             scale, frame_idx, n_frames, img_shape,
             rois_now, state.delete_mode, state.hatch_mode, state.dirty,
-            show_bg=show_bg,
             show_rois=state.show_rois,
             show_masks=state.show_masks,
             drag_start=state.start_display,
@@ -873,8 +933,6 @@ def main() -> None:
             state.show_rois = not state.show_rois
         elif key == KEY_TOGGLE_MASKS:
             state.show_masks = not state.show_masks
-        elif key == KEY_TOGGLE_BG:
-            show_bg = not show_bg
         elif key == KEY_NEXT_FRAME:
             frame_idx = min(frame_idx + 1, n_frames - 1)
             state.current_frame = reader.get_frame(frame_idx)
@@ -894,7 +952,6 @@ def main() -> None:
             state.dirty = False
 
     reader.close()
-    bg_reader.close()
     cv2.destroyAllWindows()
 
 

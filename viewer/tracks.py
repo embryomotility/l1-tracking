@@ -14,7 +14,7 @@ image that is actually passed to the detector.  If ``--background`` is not
 supplied the background is computed on-the-fly from the first 100 frames.
 
 Usage:
-    python viewer/tracks.py -d <data_dir> [--background /path/to/bg.npy] [--display-max 1800]
+    python viewer/tracks.py -d <data_dir> [--background /path/to/bg.npy] [--display-max 1800] [--zoom 1.0]
 """
 
 import argparse
@@ -606,7 +606,6 @@ def render_frame(
     by_frame: Optional[dict] = None,
     by_track: Optional[dict] = None,
     show_bg: bool = False,
-    display_max: int = DISPLAY_MAX,
 ) -> np.ndarray:
     """Compose the full display canvas for one frame.
 
@@ -639,17 +638,18 @@ def render_frame(
         Per-track trajectory lookup (from ``_load_trajectories``).
     show_bg : bool
         Whether *frame* is the background-subtracted detector input.
-    display_max : int
-        Maximum pixel dimension for display scaling.
 
     Returns
     -------
     np.ndarray
         Composed BGR canvas (info panel / image / keymap).
     """
-    gray           = _normalize_frame(frame)
-    bgr_full       = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-    bgr_scaled, _  = _scale_to_fit(bgr_full, display_max)
+    gray     = _normalize_frame(frame)
+    bgr_full = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    h, w     = bgr_full.shape[:2]
+    interp   = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    bgr_scaled = cv2.resize(bgr_full, (int(w * scale), int(h * scale)),
+                            interpolation=interp)
 
     if show_rois and boxes is not None and len(boxes) > 0:
         frame_panel = _draw_detections(bgr_scaled, boxes, masks, labels, scale)
@@ -732,6 +732,13 @@ def main() -> None:
             "computed on-the-fly from the first 100 frames."
         ),
     )
+    parser.add_argument(
+        "--zoom",
+        dest="zoom",
+        type=float,
+        default=1.0,
+        help="Display zoom factor relative to fit-to-screen (default: 1.0)",
+    )
     args = parser.parse_args()
 
     data_dir = args.data_dir
@@ -758,13 +765,14 @@ def main() -> None:
 
     n_frames  = reader.n_frames
     img_shape = reader.img_shape
+    img_h, img_w = img_shape
     print(f"  n_frames={n_frames}  shape={img_shape}")
 
     display_max = args.display_max
 
-    # Pre-compute stable display scale from frame 0 so the window never resizes.
-    first_frame = reader.get_frame(0)
-    _, scale    = _scale_to_fit(_normalize_frame(first_frame), display_max)
+    base_scale = min(display_max / img_h, display_max / img_w)
+    scale      = base_scale * args.zoom
+    print(f"  Display scale: {scale:.3f}x (zoom={args.zoom}, base={base_scale:.3f})")
 
     print("  Loading trajectories ...")
     by_frame, by_track = _load_trajectories(data_dir)
@@ -791,7 +799,6 @@ def main() -> None:
             by_frame=by_frame,
             by_track=by_track,
             show_bg=show_bg,
-            display_max=display_max,
         )
         cv2.imshow("tracks_viewer", canvas)
 

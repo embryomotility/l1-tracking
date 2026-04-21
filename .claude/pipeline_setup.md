@@ -101,21 +101,55 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
 1. Detect embryos in the first frame using a trained detector.
     - `scripts/l1_detection.py` (mode: `detect_once`) — runs Mask R-CNN embryo detector on frame 0; saves fixed ROI boxes to `processing/embryo/rois_fixed.npy`
     - `scripts/l1_detection.py` (mode: `validate_once`) — overlays saved ROI boxes on frame 0 and writes `validation/embryo_detection_frame0.png` for visual QC
+    - **Center-crop preprocessing:** pass `--crop_h 300 --crop_w 400` to both modes; detector runs on the 300×400 center region only (where all embryos reside), then translates boxes back to full-image coordinates before saving. Requires the embryo model to have been trained with the same crop (see `training/embryo_maskrcnn.ini` `[preprocessing]` section). The larval detector (`detect` mode) runs on the full image — no crop args needed.
+    - **Training:** `python scripts/objectdetector_maskrcnn.py train training/embryo_maskrcnn.ini` applies the crop automatically via the ini; `training/larva_maskrcnn.ini` has no `[preprocessing]` section so larval training uses the full image unchanged.
+    - **Duplicate suppression:** `predict_detection_bb` in `tracking/detection.py` applies greedy IoU NMS on fixed-size boxes after inference (`nms_iou_threshold=0.3` default) to prevent the same embryo receiving two overlapping detections. This is a post-processing step independent of training quality.
 2. Manually correct any detection errors in the first frame. 
-    - Errors piped to EMOTILITY_ROOT/training/l1/embryo_maskrcnn.
     - `viewer/annotate_embryos.py` — interactive click-to-place ROI tool; saves corrected rois/masks/labels to `processing/embryo/`
+    - After corrections, append the corrected frame(s) to the central training repository:
+      ```
+      python scripts/append_training_data.py \
+          --data_dir <dataset_root> --detector embryo \
+          --out_dir $EMOTILITY_ROOT/training/embryo_maskrcnn \
+          --frames <frame_idx ...>   # or --all_frames
+      ```
+    - The script is idempotent; re-running will not duplicate samples. Provenance is tracked in `manifest.csv` at the repository root (`idx, source_dataset, source_frame, split, corrected, date_added`).
+    - The repository accumulates corrections across all datasets; each retrain uses the full repository.
+    - **Training set strategy:** Since detection runs only on frame 0, each new dataset contributes very few frames. To avoid the original dataset dominating, append frames 0–9 per new dataset (embryos are stationary across 50 s so corrections from frame 0 apply; 10 frames/dataset reaches ~25% new-data share after ~35 datasets). All frames from one dataset are assigned to the same train/test split to prevent leakage between nearly-identical frames. The original training set (3407 frames) should be downsampled to ~500 with `prepare_training_json.py --n_frames 500` once a few new datasets have been appended.
 3. Project embryo ROIs to subsequent frames until the roi is classified as hatch
-    - `scripts/run_hatch_classifier.py` — runs ResNet-18 hatch classifier on fixed embryo ROIs across all frames; outputs `processing/hatch_frames.json` with per-embryo hatch frame indices
+    - `scripts/run_hatch_classifier.py -m run` — runs ResNet-18 hatch classifier on fixed embryo ROIs across all frames; outputs `processing/hatch_frames.json` with per-embryo hatch frame indices
+    - `scripts/run_hatch_classifier.py -m validate` — saves `validation/hatch_classification.png`: contact sheet (embryos × 5 frames) centred on each detected hatch frame (green border) or last 5 frames for no-hatch embryos (red border + "no hatch" label)
+    - **Performance note (dataset 20260410):** On the first dataset (single-dataset training), the classifier detected 7/7 hatching embryos (100% sensitivity) with 1/2 false positives on non-hatching embryos and a median frame error of 7 frames (~35s). Both failure modes expected to improve with more training data.
 4. Manually correct any misclasified hatches. 
     - Errors piped to EMOTILITY_ROOT/training/l1/hatch_classifier.
     - `viewer/annotate_embryos.py` (hatch mode, press 'h') — marks `hatching_at_frame` per embryo
+    - After corrections, append the corrected dataset to the central hatch classifier training repository:
+      ```
+      python scripts/prepare_hatch_training_data.py \
+          --data_dir <dataset_root> \
+          --out_dir $EMOTILITY_ROOT/training/l1/hatch_classifier \
+          [--window 50] [--crop_size 40]
+      ```
+      Extracts a balanced window of 40×40 crops (up to `--window` frames before and after `hatching_at_frame`) centred on each embryo ROI. Idempotent; provenance tracked in `manifest.csv`. The repository accumulates data across all datasets.
+    - Retrain the classifier using accumulated data:
+      ```
+      python scripts/train_hatch_classifier.py \
+          --data_dir $EMOTILITY_ROOT/training/l1/hatch_classifier \
+          --out_path $EMOTIVITY_ROOT/models/hatch_classifier/current_model/hatch.pth
+      ```
 5. Detect larval worms across all frames
     - `scripts/l1_detection.py` (mode: `detect`) — runs Mask R-CNN larva detector over all frames; outputs masks/labels/ROIs to `processing/larval/`
 6. Manually identify all frames where larval detections were dropped.
     - `viewer/flag_detections.py` — keyboard-driven frame viewer (j/k navigate, f flag, s save); outputs `processing/flagged_frames.json`
 7. For each dropped frame manually annotate the larval ROIs.
-    - Errors piped to EMOTILITY_ROOT/training/l1/larva_maskrcnn.
     - `viewer/add_detections.py` — draw bounding boxes, brush-edit masks, Otsu auto-threshold; saves to `processing/larval/`
+    - After annotations, append the corrected frames to the central training repository:
+      ```
+      python scripts/append_training_data.py \
+          --data_dir <dataset_root> --detector larva \
+          --out_dir $EMOTILITY_ROOT/training/larva_maskrcnn \
+          --frames <frame_idx ...>   # or --all_frames
+      ```
 8. Run tracker
     - `scripts/run_l1_tracking.py` — Kalman + Hungarian multi-target tracker; outputs `trajectories.csv`, `skeletons.csv`, `metrics.csv`, `occlusions.csv`
 9. Manually correction linked detections. 
