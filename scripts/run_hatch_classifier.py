@@ -36,6 +36,8 @@ Usage
 import sys
 import argparse
 import json
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from inspect import getmembers, isfunction
 from pathlib import Path
 from typing import Optional
@@ -123,6 +125,32 @@ def _crop_center(
     img_padded = np.pad(image, pad_width=pad, mode='edge')
     cy_p, cx_p = cy + pad, cx + pad
     return img_padded[cy_p - half: cy_p + half, cx_p - half: cx_p + half]
+
+
+def _crop_all_centers(
+    image: np.ndarray,
+    centers: np.ndarray,
+    size: int,
+) -> np.ndarray:
+    """Extract crops for all centers from a single padded frame.
+
+    Parameters
+    ----------
+    image : np.ndarray, shape (H, W), dtype uint8
+    centers : np.ndarray, shape (N, 2), columns [cx, cy]
+    size : int
+
+    Returns
+    -------
+    np.ndarray, shape (N, size, size), dtype uint8
+    """
+    half = size // 2
+    img_padded = np.pad(image, pad_width=half, mode='edge')
+    out = np.empty((len(centers), size, size), dtype=image.dtype)
+    for i, (cx, cy) in enumerate(centers):
+        cy_p, cx_p = int(cy) + half, int(cx) + half
+        out[i] = img_padded[cy_p - half: cy_p + half, cx_p - half: cx_p + half]
+    return out
 
 
 def _find_consecutive_ones(
@@ -226,6 +254,11 @@ def run(
     device = torch.device(device_str)
     logger.info(f'Using device: {device_str}')
     model = HatchClassifier(clf_path, device_str).to(device)
+    try:
+        model = torch.compile(model)
+        logger.info('torch.compile applied to model')
+    except Exception:
+        pass  # compile unavailable in this build
 
     grid = NDTiffGrid(path_bf_pointer(data_dir))
     n_frames = grid.sequence_size()
@@ -234,23 +267,56 @@ def run(
     # predictions[embryo_id][frame] = 0|1
     all_preds = np.zeros((n_embryos, n_frames), dtype=np.uint8)
 
-    with torch.no_grad():
-        for t in tqdm(range(n_frames), desc='Classifying hatch'):
-            frame = grid[t]  # (H, W) uint8
+    # Pack multiple frames per GPU call so the batch is large enough to saturate the GPU.
+    frames_per_batch = max(1, batch_size // max(n_embryos, 1))
+    # Keep this many frames prefetched; 8 workers load tiles in parallel (numpy releases GIL).
+    PREFETCH = max(frames_per_batch * 4, 32)
+    N_IO_WORKERS = 8
 
-            # Build batch of crops for all embryos in this frame
-            crops = []
-            for cx, cy in centers:
-                crop = _crop_center(frame, int(cx), int(cy), roi_size)
-                img = TF.to_tensor(crop).repeat(3, 1, 1)  # (3, H, W)
-                crops.append(img)
+    def _frames_to_tensor(frames: list) -> torch.Tensor:
+        """Stack crops from multiple frames into one (B*N, 3, H, W) tensor."""
+        parts = []
+        for frame in frames:
+            crops = _crop_all_centers(frame, centers, roi_size)  # (N, H, W) uint8
+            t = torch.from_numpy(crops.astype(np.float32) / 255.0)
+            parts.append(t.unsqueeze(1).expand(-1, 3, -1, -1).contiguous())
+        return torch.cat(parts, dim=0)
 
-            # Batched inference
-            for start in range(0, n_embryos, batch_size):
-                batch = torch.stack(crops[start: start + batch_size]).to(device)
+    with torch.no_grad(), ThreadPoolExecutor(max_workers=N_IO_WORKERS) as pool:
+        # Sliding-window prefetch: keep PREFETCH futures in flight at all times.
+        pending: deque = deque()
+        next_submit = 0
+
+        def _submit_up_to(limit: int) -> None:
+            nonlocal next_submit
+            while len(pending) < limit and next_submit < n_frames:
+                pending.append((next_submit, pool.submit(grid.__getitem__, next_submit)))
+                next_submit += 1
+
+        _submit_up_to(PREFETCH)
+
+        t_start = 0
+        with tqdm(total=n_frames, desc='Classifying hatch') as pbar:
+            while t_start < n_frames:
+                t_end = min(t_start + frames_per_batch, n_frames)
+
+                # Collect the next frames_per_batch frames (already prefetched).
+                frames = []
+                for _ in range(t_end - t_start):
+                    _t, fut = pending.popleft()
+                    frames.append(fut.result())
+                    _submit_up_to(PREFETCH)  # refill window immediately
+
+                batch = _frames_to_tensor(frames).to(device)
                 logits = model(batch)
                 probs = torch.softmax(logits, dim=1)[:, 1].cpu().numpy()
-                all_preds[start: start + len(batch), t] = (probs >= threshold).astype(np.uint8)
+                preds = (probs >= threshold).astype(np.uint8)
+
+                for i, t in enumerate(range(t_start, t_end)):
+                    all_preds[:, t] = preds[i * n_embryos: (i + 1) * n_embryos]
+
+                pbar.update(t_end - t_start)
+                t_start = t_end
 
     # Determine hatch frame per embryo
     hatch_frames = []

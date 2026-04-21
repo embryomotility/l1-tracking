@@ -22,6 +22,7 @@ train_embryo=(
         --mixed_precision
         --checkpoint_interval 5
         --early_stop_patience 3
+
     )
 
 train_larva=(
@@ -36,8 +37,9 @@ train_larva=(
     --early_stop_patience 3
 )
 
-log_embryo=/home/cabrittin/bigd1/embryomotility/training/embryo_maskrcnn/logs/train.log
-log_larva=/home/cabrittin/bigd1/embryomotility/training/larva_maskrcnn/logs/train.log
+#log_embryo=/home/cabrittin/bigd1/embryomotility/training/embryo_maskrcnn/logs/train.log
+log_embryo=/home/brittinc/bigd1/emotility/training/l1/embryo_maskrcnn/logs/train.log
+#log_larva=/home/cabrittin/bigd1/embryomotility/training/larva_maskrcnn/logs/train.log
 
 # Don't exit on failure — we want both scripts to run
 set +e
