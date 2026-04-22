@@ -126,7 +126,12 @@ def _load_hatch_frames(data_dir: str) -> list[dict]:
     if not p.exists():
         return []
     with open(p) as fh:
-        return json.load(fh)
+        data = json.load(fh)
+    # Normalize missing or null hatch frames to -1 so callers can use int comparisons.
+    for entry in data:
+        if entry.get('hatching_at_frame') is None:
+            entry['hatching_at_frame'] = -1
+    return data
 
 
 def _load_track_info(data_dir: str) -> dict[int, TrackInfo]:
@@ -264,8 +269,8 @@ def _match_embryos_to_tracks(
     """
     # Sort embryos by hatch frame (unhatched embryos last).
     def _sort_key(e: dict) -> int:
-        h = e.get('hatching_at_frame', -1)
-        return h if h >= 0 else 10_000_000
+        h = e.get('hatching_at_frame')
+        return h if (h is not None and h >= 0) else 10_000_000
 
     embryos_sorted = sorted(embryos, key=_sort_key)
 
@@ -370,8 +375,8 @@ def _build_worm_records(
 
     # 1. Matched embryos.
     def _hatch_sort(e: dict) -> int:
-        h = e.get('hatching_at_frame', -1)
-        return h if h >= 0 else 10_000_000
+        h = e.get('hatching_at_frame')
+        return h if (h is not None and h >= 0) else 10_000_000
 
     for emb in sorted(embryos, key=_hatch_sort):
         roi_id  = emb['roi_id']
