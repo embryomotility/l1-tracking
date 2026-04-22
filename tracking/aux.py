@@ -174,6 +174,34 @@ def path_trajectories(dataset_dir: Path) -> Path:
     return fout
 
 
+def path_trajectories_linked(dataset_dir: Path) -> Path:
+    """Return the path to the link-corrected trajectory CSV (working copy)."""
+    fout = Path(dataset_dir) / 'processing' / 'trajectories_linked.csv'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
+def path_skeletons_linked(dataset_dir: Path) -> Path:
+    """Return the path to the link-corrected skeleton-points CSV (working copy)."""
+    fout = Path(dataset_dir) / 'processing' / 'skeletons_linked.csv'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
+def path_metrics_linked(dataset_dir: Path) -> Path:
+    """Return the path to the link-corrected per-track metrics CSV (working copy)."""
+    fout = Path(dataset_dir) / 'processing' / 'metrics_linked.csv'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
+def path_tracklet_links(dataset_dir: Path) -> Path:
+    """Return the path to the manual tracklet-link corrections JSON."""
+    fout = Path(dataset_dir) / 'processing' / 'tracklet_links.json'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
 def path_skeletons_csv(dataset_dir: Path) -> Path:
     """Return the path to the per-frame skeleton-points CSV."""
     fout = Path(dataset_dir) / 'processing' / 'skeletons.csv'

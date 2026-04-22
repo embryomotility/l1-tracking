@@ -34,6 +34,7 @@ import os
 import csv
 import json
 import argparse
+import shutil
 from collections import defaultdict
 from inspect import getmembers, isfunction
 from pathlib import Path
@@ -53,8 +54,11 @@ from tracking.tracker import DetectionParser, Tracker
 from tracking.aux import (
     setup_logging,
     path_trajectories,
+    path_trajectories_linked,
     path_skeletons_csv,
+    path_skeletons_linked,
     path_metrics,
+    path_metrics_linked,
     path_occlusions,
     path_validation_tracking,
 )
@@ -196,6 +200,11 @@ def run(
                               path_validation_tracking(data_dir),
                               n_frames=n_frames)
     logger.info(f'Saved validation to {path_validation_tracking(data_dir)}')
+
+    shutil.copy(path_trajectories(data_dir),  path_trajectories_linked(data_dir))
+    shutil.copy(path_skeletons_csv(data_dir), path_skeletons_linked(data_dir))
+    shutil.copy(path_metrics(data_dir),       path_metrics_linked(data_dir))
+    logger.info('Copied tracker outputs to *_linked.csv working copies')
 
 
 def validate(

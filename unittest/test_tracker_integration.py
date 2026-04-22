@@ -34,11 +34,11 @@ from tracking.tracker import DetectionParser, Tracker
 
 N_LARVAE: int = 10
 N_FRAMES: int = 100
-ARENA_SIZE: int = 500
-SEMI_MAJOR: int = 8    # ellipse long semi-axis (pixels)
-SEMI_MINOR: int = 3    # ellipse short semi-axis (pixels)
+ARENA_SIZE: int = 800
+SEMI_MAJOR: int = 30   # ellipse long semi-axis (pixels) — sized so step << box width
+SEMI_MINOR: int = 10   # ellipse short semi-axis (pixels)
 STEP_STD: float = 3.0  # random-walk step std dev (pixels per frame)
-MIN_SEP: float = 40.0  # minimum initial separation between larvae
+MIN_SEP: float = 100.0 # minimum initial separation between larvae
 SEED: int = 42
 WARMUP: int = 5        # frames to ignore before asserting track count
 POS_ERROR_THRESH: float = 8.0  # pixels — maximum allowed mean positional error
@@ -195,7 +195,11 @@ def run_pipeline(
 
     for f, (mask, labels) in enumerate(frames):
         detections = parser.parse_frame(mask, labels)
-        traj, occ = tracker.update(f, detections)
+        if f == 0:
+            traj = tracker.initialize(f, detections)
+            occ  = []
+        else:
+            traj, occ = tracker.update(f, detections)
         all_traj.append(traj)
         all_occ.append(occ)
 

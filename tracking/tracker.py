@@ -121,11 +121,18 @@ class DetectionParser:
                 'tips': (None, None),
             })
 
+            row_min = int(instance_pixels[:, 0].min())
+            row_max = int(instance_pixels[:, 0].max())
+            col_min = int(instance_pixels[:, 1].min())
+            col_max = int(instance_pixels[:, 1].max())
+
             detections.append({
                 'label': int(lbl),
                 'cx': cx,
                 'cy': cy,
                 'area': area,
+                'box': [float(col_min), float(row_min),
+                        float(col_max + 1), float(row_max + 1)],
                 'skeleton': skel['coords'],
                 'arc_length': skel['arc_length'],
                 'tips': skel['tips'],

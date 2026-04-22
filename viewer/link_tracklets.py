@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""
+Keyboard- and mouse-driven OpenCV viewer for manually linking broken tracklets.
+
+After running the tracker, a single worm may be split into multiple tracklets
+due to occlusion or missed detections.  This tool lets the user designate that
+two tracklets belong to the same worm by clicking to select and then link them.
+Corrections are recorded in ``processing/tracklet_links.json`` and applied to
+the ``*_linked.csv`` working copies by ``scripts/apply_tracklet_links.py``.
+
+The viewer reads from ``trajectories_linked.csv`` only; the original tracker
+outputs (``trajectories.csv`` etc.) are never touched.
+
+Usage
+-----
+    python viewer/link_tracklets.py -d <data_dir> [--display-max 1800] [--zoom 1.0]
+
+Keybindings
+-----------
+    j / k   prev / next frame
+    [ / ]   jump to first / last frame of the selected track
+    r       toggle ROI overlay
+    t       toggle track overlay
+    l       toggle LINK mode  (click assigns second track to link to selection)
+    c       clear current selection
+    u       undo last link
+    s       save links to processing/tracklet_links.json
+    q / Esc quit (auto-saves if unsaved changes exist)
+"""
+
+import argparse
+import csv
+import json
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tracking import path_larval_rois, path_larval_masks, path_larval_labels, path_bf_pointer
+from tracking.aux import path_trajectories_linked, path_tracklet_links
+from tracking.detection import decode_masks, tighten_boxes
+from pipemanager.imgstruct import NDTiffGrid
+
+# Import shared utilities from tracks.py
+from viewer.tracks import (
+    FrameReader,
+    _normalize_frame,
+    _load_detections,
+    _draw_detections,
+    DISPLAY_MAX,
+    INFO_PANEL_HEIGHT,
+    KEYMAP_HEIGHT,
+    FONT,
+    FONT_SCALE,
+    FONT_THICKNESS,
+    COLOR_BG,
+    COLOR_TEXT,
+    COLOR_KEYMAP_BG,
+    _TRACK_COLORS,
+    _TRAIL_LEN,
+)
+
+# ---------------------------------------------------------------------------
+# Keybindings
+# ---------------------------------------------------------------------------
+KEY_QUIT         = ord("q")
+KEY_PREV_FRAME   = ord("j")
+KEY_NEXT_FRAME   = ord("k")
+KEY_TRACK_START  = ord("[")
+KEY_TRACK_END    = ord("]")
+KEY_TOGGLE_ROIS  = ord("r")
+KEY_TOGGLE_TRACKS = ord("t")
+KEY_LINK_MODE    = ord("l")
+KEY_CLEAR_SEL    = ord("c")
+KEY_UNDO         = ord("u")
+KEY_SAVE         = ord("s")
+
+KEYMAP_LABEL = (
+    "j/k: prev/next  [/]: track start/end  r: ROIs  t: tracks  "
+    "l: link mode  c: clear sel  u: undo  s: save  q: quit"
+)
+
+# Pixel radius within which a click is snapped to the nearest track centroid.
+_SNAP_RADIUS_PX = 20
+
+# Side panel width (pixels) for the links list.
+_SIDE_PANEL_W = 220
+
+# Colors (BGR)
+_COLOR_SELECTED   = (255, 255, 255)   # white ring for selected track
+_COLOR_LINK_LINE  = (255, 220, 0)     # cyan-yellow dashed line between linked endpoints
+_COLOR_LINK_MODE  = (0, 200, 255)     # info-panel highlight when link mode is active
+
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LinkState:
+    """Mutable viewer state shared between the main loop and mouse callback."""
+    selected_id: Optional[int] = None
+    links: list = field(default_factory=list)   # list of (from_id, to_id)
+    dirty: bool = False
+    link_mode: bool = False
+    needs_redraw: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Trajectory loader (reads *_linked.csv)
+# ---------------------------------------------------------------------------
+
+def _load_trajectories_linked(
+    data_dir: str,
+) -> tuple[dict, dict]:
+    """Load trajectories_linked.csv and build per-frame and per-track lookups.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+
+    Returns
+    -------
+    tuple of (by_frame, by_track)
+        ``by_frame`` : dict mapping frame_idx → list of (track_id, cx, cy, occluded)
+        ``by_track``  : dict mapping track_id → list of (frame_idx, cx, cy) sorted by frame
+    """
+    traj_path = path_trajectories_linked(data_dir)
+    by_frame: dict[int, list] = defaultdict(list)
+    by_track: dict[int, list] = defaultdict(list)
+
+    if not traj_path.exists():
+        return by_frame, by_track
+
+    with open(traj_path, newline='') as fh:
+        for row in csv.DictReader(fh):
+            fidx     = int(row['frame_idx'])
+            tid      = int(row['track_id'])
+            cx       = float(row['cx'])
+            cy       = float(row['cy'])
+            occluded = row['occluded'].strip().lower() in ('1', 'true', 'yes')
+            by_frame[fidx].append((tid, cx, cy, occluded))
+            by_track[tid].append((fidx, cx, cy))
+
+    for tid in by_track:
+        by_track[tid].sort(key=lambda t: t[0])
+
+    return by_frame, by_track
+
+
+def _build_track_bounds(
+    by_track: dict,
+) -> dict[int, tuple[int, int]]:
+    """Return mapping of track_id → (first_frame, last_frame).
+
+    Parameters
+    ----------
+    by_track : dict
+        Per-track list of (frame_idx, cx, cy) sorted by frame.
+
+    Returns
+    -------
+    dict[int, tuple[int, int]]
+        First and last frame index for each track.
+    """
+    return {tid: (pts[0][0], pts[-1][0]) for tid, pts in by_track.items()}
+
+
+# ---------------------------------------------------------------------------
+# Links I/O
+# ---------------------------------------------------------------------------
+
+def _load_links(data_dir: str) -> list[tuple[int, int]]:
+    """Load existing tracklet_links.json if present.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+
+    Returns
+    -------
+    list of (from_id, to_id)
+    """
+    p = path_tracklet_links(data_dir)
+    if not p.exists():
+        return []
+    with open(p) as fh:
+        payload = json.load(fh)
+    return [(d['from_id'], d['to_id']) for d in payload.get('links', [])]
+
+
+def _save_links(data_dir: str, links: list[tuple[int, int]]) -> None:
+    """Write links to processing/tracklet_links.json.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+    links : list of (from_id, to_id)
+        Confirmed tracklet links.
+    """
+    p = path_tracklet_links(data_dir)
+    payload = {'links': [{'from_id': a, 'to_id': b} for a, b in links]}
+    with open(p, 'w') as fh:
+        json.dump(payload, fh, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Mouse callback
+# ---------------------------------------------------------------------------
+
+def _make_mouse_cb(
+    state: LinkState,
+    by_frame: dict,
+    scale: float,
+    info_panel_h: int,
+) -> callable:
+    """Return a mouse callback that handles track selection and linking.
+
+    Parameters
+    ----------
+    state : LinkState
+        Shared viewer state.
+    by_frame : dict
+        Per-frame trajectory lookup.
+    scale : float
+        Display-to-full-res scale factor.
+    info_panel_h : int
+        Height of the info panel above the image (to offset y clicks).
+
+    Returns
+    -------
+    callable
+        OpenCV mouse callback.
+    """
+    def _cb(event: int, x: int, y: int, flags: int, param: object) -> None:
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+
+        # Convert display coords to full-res image coords.
+        # Also subtract the info panel offset on y.
+        img_x = x / scale
+        img_y = (y - info_panel_h) / scale
+
+        # Find nearest track centroid in the *current* frame.
+        # We store the current frame index via a mutable container.
+        frame_idx: int = param['frame_idx']
+        entries = by_frame.get(frame_idx, [])
+        if not entries:
+            return
+
+        best_tid, best_dist = None, float('inf')
+        for tid, cx, cy, _ in entries:
+            d = ((cx - img_x) ** 2 + (cy - img_y) ** 2) ** 0.5
+            if d < best_dist:
+                best_dist = d
+                best_tid  = tid
+
+        snap_radius = _SNAP_RADIUS_PX / scale
+        if best_dist > snap_radius:
+            return  # click not close enough to any track
+
+        if state.selected_id is None:
+            state.selected_id = best_tid
+        elif state.link_mode and best_tid != state.selected_id:
+            state.links.append((state.selected_id, best_tid))
+            state.dirty = True
+            state.selected_id = None
+        else:
+            # Change selection (link mode off, or clicked same track).
+            state.selected_id = best_tid
+
+        state.needs_redraw = True
+
+    return _cb
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def _draw_tracks_with_links(
+    bgr: np.ndarray,
+    frame_idx: int,
+    by_frame: dict,
+    by_track: dict,
+    scale: float,
+    state: LinkState,
+    trail_len: int = _TRAIL_LEN,
+) -> np.ndarray:
+    """Draw track trails, selection ring, and link lines on *bgr*.
+
+    Parameters
+    ----------
+    bgr : np.ndarray
+        BGR display image (already scaled).
+    frame_idx : int
+        Current frame index.
+    by_frame : dict
+        Per-frame trajectory lookup.
+    by_track : dict
+        Per-track trajectory lookup.
+    scale : float
+        Coordinate conversion factor.
+    state : LinkState
+        Current viewer state (selected_id, links).
+    trail_len : int
+        Number of past frames to include in polyline trail.
+
+    Returns
+    -------
+    np.ndarray
+        BGR image with overlays drawn.
+    """
+    out = bgr.copy()
+    current = by_frame.get(frame_idx, [])
+
+    for tid, cx, cy, occluded in current:
+        color = _TRACK_COLORS[tid % len(_TRACK_COLORS)]
+
+        trail = [(int(x * scale), int(y * scale))
+                 for f, x, y in by_track[tid]
+                 if frame_idx - trail_len <= f <= frame_idx]
+        if len(trail) >= 2:
+            pts = np.array(trail, dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(out, [pts], isClosed=False, color=color,
+                          thickness=1, lineType=cv2.LINE_AA)
+
+        cx_d, cy_d = int(cx * scale), int(cy * scale)
+        if occluded:
+            cv2.circle(out, (cx_d, cy_d), 5, color, 1, lineType=cv2.LINE_AA)
+        else:
+            cv2.circle(out, (cx_d, cy_d), 5, color, -1, lineType=cv2.LINE_AA)
+        cv2.putText(out, str(tid), (cx_d + 7, cy_d - 4),
+                    FONT, FONT_SCALE, color, FONT_THICKNESS, cv2.LINE_AA)
+
+        # Highlight selected track with a white ring.
+        if tid == state.selected_id:
+            cv2.circle(out, (cx_d, cy_d), 10, _COLOR_SELECTED, 2, lineType=cv2.LINE_AA)
+
+    # Draw a dashed line from the last position of A to the first position of B
+    # for each confirmed link.
+    for from_id, to_id in state.links:
+        if from_id not in by_track or to_id not in by_track:
+            continue
+        _, fx, fy = by_track[from_id][-1]   # last frame of A
+        _, tx, ty = by_track[to_id][0]      # first frame of B
+        p1 = (int(fx * scale), int(fy * scale))
+        p2 = (int(tx * scale), int(ty * scale))
+        _draw_dashed_line(out, p1, p2, _COLOR_LINK_LINE, thickness=2, dash_len=10)
+
+    return out
+
+
+def _draw_dashed_line(
+    img: np.ndarray,
+    p1: tuple[int, int],
+    p2: tuple[int, int],
+    color: tuple[int, int, int],
+    thickness: int = 1,
+    dash_len: int = 8,
+) -> None:
+    """Draw a dashed line between *p1* and *p2* on *img* in-place.
+
+    Parameters
+    ----------
+    img : np.ndarray
+        BGR image to draw on.
+    p1, p2 : tuple[int, int]
+        Start and end points.
+    color : tuple[int, int, int]
+        BGR color.
+    thickness : int
+        Line thickness.
+    dash_len : int
+        Length of each dash in pixels.
+    """
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    dist = max(int((dx ** 2 + dy ** 2) ** 0.5), 1)
+    n_dashes = dist // (dash_len * 2) + 1
+    for i in range(n_dashes):
+        t0 = (i * 2 * dash_len) / dist
+        t1 = min((i * 2 * dash_len + dash_len) / dist, 1.0)
+        x0 = int(p1[0] + t0 * dx)
+        y0 = int(p1[1] + t0 * dy)
+        x1 = int(p1[0] + t1 * dx)
+        y1 = int(p1[1] + t1 * dy)
+        cv2.line(img, (x0, y0), (x1, y1), color, thickness, lineType=cv2.LINE_AA)
+
+
+def _make_info_panel(
+    width: int,
+    frame_idx: int,
+    n_frames: int,
+    img_shape: tuple[int, int],
+    show_rois: bool,
+    n_dets: Optional[int],
+    show_tracks: bool,
+    n_tracks: Optional[int],
+    state: LinkState,
+) -> np.ndarray:
+    """Build the top status panel including link/selection state.
+
+    Parameters
+    ----------
+    width : int
+        Panel width in pixels.
+    frame_idx : int
+        Current frame index.
+    n_frames : int
+        Total frame count.
+    img_shape : tuple of (H, W)
+        Original image dimensions.
+    show_rois : bool
+        ROI overlay active.
+    n_dets : int or None
+        Detection count for this frame.
+    show_tracks : bool
+        Track overlay active.
+    n_tracks : int or None
+        Active track count for this frame.
+    state : LinkState
+        Current viewer state.
+
+    Returns
+    -------
+    np.ndarray
+        BGR info panel.
+    """
+    panel = np.full((INFO_PANEL_HEIGHT, width, 3), COLOR_BG, dtype=np.uint8)
+    h, w  = img_shape
+    line1  = f"Frame: {frame_idx}/{n_frames - 1}  |  Image: {w}x{h}"
+
+    roi_tag = f"ROIs: {'ON' if show_rois else 'OFF'}"
+    if n_dets is not None:
+        roi_tag += f" ({n_dets})"
+    trk_tag = f"Tracks: {'ON' if show_tracks else 'OFF'}"
+    if n_tracks is not None:
+        trk_tag += f" ({n_tracks})"
+    line2 = f"{roi_tag}  |  {trk_tag}"
+
+    mode_str = "LINK" if state.link_mode else "NAV"
+    sel_str  = str(state.selected_id) if state.selected_id is not None else "none"
+    mode_color = _COLOR_LINK_MODE if state.link_mode else COLOR_TEXT
+    line3 = f"Links: {len(state.links)}  |  Selected: {sel_str}  |  Mode: {mode_str}"
+
+    cv2.putText(panel, line1, (8, 14), FONT, FONT_SCALE, COLOR_TEXT,
+                FONT_THICKNESS, cv2.LINE_AA)
+    cv2.putText(panel, line2, (8, 30), FONT, FONT_SCALE, COLOR_TEXT,
+                FONT_THICKNESS, cv2.LINE_AA)
+    cv2.putText(panel, line3, (8, 46), FONT, FONT_SCALE, mode_color,
+                FONT_THICKNESS, cv2.LINE_AA)
+    return panel
+
+
+def _make_side_panel(
+    height: int,
+    links: list[tuple[int, int]],
+) -> np.ndarray:
+    """Build a right-side panel listing confirmed links.
+
+    Parameters
+    ----------
+    height : int
+        Panel height (should match the image region height).
+    links : list of (from_id, to_id)
+        Confirmed tracklet links.
+
+    Returns
+    -------
+    np.ndarray
+        BGR side panel.
+    """
+    panel = np.full((height, _SIDE_PANEL_W, 3), (25, 25, 25), dtype=np.uint8)
+    cv2.putText(panel, "Links", (8, 18), FONT, FONT_SCALE, COLOR_TEXT,
+                FONT_THICKNESS, cv2.LINE_AA)
+    cv2.line(panel, (4, 22), (_SIDE_PANEL_W - 4, 22), (80, 80, 80), 1)
+
+    for i, (a, b) in enumerate(links):
+        y = 40 + i * 18
+        if y + 10 > height:
+            cv2.putText(panel, "...", (8, y), FONT, FONT_SCALE,
+                        COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
+            break
+        color_a = _TRACK_COLORS[a % len(_TRACK_COLORS)]
+        color_b = _TRACK_COLORS[b % len(_TRACK_COLORS)]
+        cv2.putText(panel, f"{a}", (8, y), FONT, FONT_SCALE,
+                    color_a, FONT_THICKNESS, cv2.LINE_AA)
+        cv2.putText(panel, "->", (40, y), FONT, FONT_SCALE,
+                    COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
+        cv2.putText(panel, f"{b}", (68, y), FONT, FONT_SCALE,
+                    color_b, FONT_THICKNESS, cv2.LINE_AA)
+
+    return panel
+
+
+def _make_keymap_panel(width: int) -> np.ndarray:
+    """Build the bottom keymap hint panel.
+
+    Parameters
+    ----------
+    width : int
+        Panel width in pixels.
+
+    Returns
+    -------
+    np.ndarray
+        BGR keymap panel.
+    """
+    panel = np.full((KEYMAP_HEIGHT, width, 3), COLOR_KEYMAP_BG, dtype=np.uint8)
+    cv2.putText(panel, KEYMAP_LABEL, (8, 20), FONT, FONT_SCALE, COLOR_TEXT,
+                FONT_THICKNESS, cv2.LINE_AA)
+    return panel
+
+
+def _render(
+    frame: np.ndarray,
+    scale: float,
+    frame_idx: int,
+    n_frames: int,
+    img_shape: tuple[int, int],
+    show_rois: bool,
+    boxes: Optional[np.ndarray],
+    masks: Optional[np.ndarray],
+    labels: Optional[np.ndarray],
+    show_tracks: bool,
+    by_frame: dict,
+    by_track: dict,
+    state: LinkState,
+) -> np.ndarray:
+    """Compose the full display canvas.
+
+    Parameters
+    ----------
+    frame : np.ndarray
+        Raw grayscale frame.
+    scale : float
+        Display scale factor.
+    frame_idx : int
+        Current frame index.
+    n_frames : int
+        Total frame count.
+    img_shape : tuple of (H, W)
+        Original image dimensions.
+    show_rois : bool
+        Whether to draw detection overlays.
+    boxes, masks, labels : arrays or None
+        Detection data for this frame.
+    show_tracks : bool
+        Whether to draw track trails.
+    by_frame, by_track : dicts
+        Trajectory lookups.
+    state : LinkState
+        Current viewer state.
+
+    Returns
+    -------
+    np.ndarray
+        Composed BGR canvas.
+    """
+    gray       = _normalize_frame(frame)
+    bgr_full   = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    bh, bw     = bgr_full.shape[:2]
+    interp     = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    bgr_scaled = cv2.resize(bgr_full, (int(bw * scale), int(bh * scale)),
+                            interpolation=interp)
+
+    if show_rois and boxes is not None and len(boxes) > 0:
+        img_panel = _draw_detections(bgr_scaled, boxes, masks, labels, scale)
+    else:
+        img_panel = bgr_scaled
+
+    if show_tracks:
+        img_panel = _draw_tracks_with_links(
+            img_panel, frame_idx, by_frame, by_track, scale, state
+        )
+
+    disp_w = img_panel.shape[1]
+    n_dets   = len(boxes) if boxes is not None else None
+    n_tracks = len(by_frame.get(frame_idx, [])) if by_frame else None
+
+    info_panel   = _make_info_panel(disp_w + _SIDE_PANEL_W,
+                                    frame_idx, n_frames, img_shape,
+                                    show_rois, n_dets, show_tracks, n_tracks, state)
+    keymap_panel = _make_keymap_panel(disp_w + _SIDE_PANEL_W)
+    side_panel   = _make_side_panel(img_panel.shape[0], state.links)
+
+    body = np.concatenate([img_panel, side_panel], axis=1)
+    return np.concatenate([info_panel, body, keymap_panel], axis=0)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    """Parse arguments and run the interactive tracklet-linking viewer."""
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-d", "--data-dir", dest="data_dir", required=True,
+        help="Root data directory",
+    )
+    parser.add_argument(
+        "--display-max", dest="display_max", type=int, default=DISPLAY_MAX,
+        help=f"Maximum pixel dimension for display (default: {DISPLAY_MAX})",
+    )
+    parser.add_argument(
+        "--zoom", dest="zoom", type=float, default=1.0,
+        help="Display zoom factor relative to fit-to-screen (default: 1.0)",
+    )
+    args = parser.parse_args()
+    data_dir = args.data_dir
+
+    print(f"Opening NDTiffGrid from {data_dir} ...")
+    try:
+        raw_grid = NDTiffGrid(path_bf_pointer(data_dir))
+    except Exception as exc:
+        print(f"Error opening image data: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    reader    = FrameReader(raw_grid)
+    n_frames  = reader.n_frames
+    img_shape = reader.img_shape
+    img_h, img_w = img_shape
+    print(f"  n_frames={n_frames}  shape={img_shape}")
+
+    base_scale = min(args.display_max / img_h, args.display_max / img_w)
+    scale      = base_scale * args.zoom
+
+    print("  Loading trajectories from trajectories_linked.csv ...")
+    by_frame, by_track = _load_trajectories_linked(data_dir)
+    if by_track:
+        print(f"  Loaded {len(by_track)} tracks across {len(by_frame)} frames")
+    else:
+        print("  No linked trajectories found — run the tracker first")
+
+    track_bounds = _build_track_bounds(by_track)
+
+    print("  Loading existing links ...")
+    existing_links = _load_links(data_dir)
+    state = LinkState(links=existing_links)
+    if existing_links:
+        print(f"  Loaded {len(existing_links)} existing links")
+
+    frame_idx               = 0
+    show_rois               = True
+    show_tracks             = True
+    boxes, masks, labels    = _load_detections(frame_idx, data_dir)
+
+    # Mutable container for the current frame index passed to mouse callback.
+    frame_ref: dict = {'frame_idx': frame_idx}
+
+    cv2.namedWindow("link_tracklets", cv2.WINDOW_AUTOSIZE)
+    cb = _make_mouse_cb(state, by_frame, scale, INFO_PANEL_HEIGHT)
+    cv2.setMouseCallback("link_tracklets", cb, frame_ref)
+
+    while True:
+        if state.needs_redraw or True:  # always redraw; cheap at 30 fps
+            canvas = _render(
+                reader.get_frame(frame_idx), scale, frame_idx, n_frames,
+                img_shape, show_rois, boxes, masks, labels,
+                show_tracks, by_frame, by_track, state,
+            )
+            cv2.imshow("link_tracklets", canvas)
+            state.needs_redraw = False
+
+        key = cv2.waitKey(30) & 0xFF
+        frame_ref['frame_idx'] = frame_idx
+
+        if key in (KEY_QUIT, 27):
+            if state.dirty:
+                _save_links(data_dir, state.links)
+                print(f"Auto-saved {len(state.links)} links to tracklet_links.json")
+            break
+
+        elif key == KEY_SAVE:
+            _save_links(data_dir, state.links)
+            state.dirty = False
+            print(f"Saved {len(state.links)} links to tracklet_links.json")
+
+        elif key == KEY_TOGGLE_ROIS:
+            show_rois = not show_rois
+
+        elif key == KEY_TOGGLE_TRACKS:
+            show_tracks = not show_tracks
+
+        elif key == KEY_NEXT_FRAME:
+            frame_idx = min(frame_idx + 1, n_frames - 1)
+            boxes, masks, labels = _load_detections(frame_idx, data_dir)
+
+        elif key == KEY_PREV_FRAME:
+            frame_idx = max(frame_idx - 1, 0)
+            boxes, masks, labels = _load_detections(frame_idx, data_dir)
+
+        elif key == KEY_TRACK_START:
+            if state.selected_id is not None and state.selected_id in track_bounds:
+                frame_idx = track_bounds[state.selected_id][0]
+                boxes, masks, labels = _load_detections(frame_idx, data_dir)
+
+        elif key == KEY_TRACK_END:
+            if state.selected_id is not None and state.selected_id in track_bounds:
+                frame_idx = track_bounds[state.selected_id][1]
+                boxes, masks, labels = _load_detections(frame_idx, data_dir)
+
+        elif key == KEY_LINK_MODE:
+            state.link_mode = not state.link_mode
+            state.selected_id = None
+
+        elif key == KEY_CLEAR_SEL:
+            state.selected_id = None
+            state.link_mode = False
+
+        elif key == KEY_UNDO:
+            if state.links:
+                removed = state.links.pop()
+                state.dirty = True
+                print(f"Undid link {removed[0]} -> {removed[1]}")
+
+    reader.close()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
