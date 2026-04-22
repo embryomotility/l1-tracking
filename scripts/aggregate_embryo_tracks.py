@@ -3,8 +3,9 @@
 Aggregate embryo detections and larval tracks into a coherent worm index.
 
 Links each embryo ROI (from ``processing/embryo/hatch_frames.json``) to the
-primary larval track that originated from it, identifies spurious short tracks
-produced during hatching, and flags tracks that exit or re-enter the field of
+primary larval track that originated from it, identifies spurious tracks
+produced during hatching (those whose entire trajectory lies within a single
+embryo ROI bounding box), and flags tracks that exit or re-enter the field of
 view.  Outputs two files:
 
 ``processing/worm_index.csv``
@@ -26,8 +27,6 @@ Options
     --match-radius      Pixel radius for embryo→track matching (default 80).
     --hatch-window      Frames either side of hatch event to search for
                         candidate tracks (default 50).
-    --min-track-frames  Tracks shorter than this are considered spurious
-                        (default 10).
     --fov-boundary      Pixel distance from image edge for FOV detection
                         (default 50).
     --dry-run           Print assignments without writing output files.
@@ -44,7 +43,9 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tracking import path_embryo_hatch_frames, path_bf_pointer
+import numpy as np
+
+from tracking import path_embryo_hatch_frames, path_bf_pointer, path_embryo_rois_fixed
 from tracking.aux import (
     path_trajectories_linked,
     path_metrics_linked,
@@ -134,8 +135,14 @@ def _load_hatch_frames(data_dir: str) -> list[dict]:
     return data
 
 
-def _load_track_info(data_dir: str) -> dict[int, TrackInfo]:
-    """Build a TrackInfo record for every track in trajectories_linked.csv.
+def _load_track_info(
+    data_dir: str,
+) -> tuple[dict[int, TrackInfo], dict[int, list[tuple[float, float]]]]:
+    """Build TrackInfo records and position lists for every track.
+
+    Reads ``trajectories_linked.csv`` in a single pass, returning both the
+    endpoint summary (for matching/FOV logic) and the full per-track (cx, cy)
+    sequence (for ROI-containment spurious detection).
 
     Parameters
     ----------
@@ -144,14 +151,15 @@ def _load_track_info(data_dir: str) -> dict[int, TrackInfo]:
 
     Returns
     -------
-    dict[int, TrackInfo]
+    tracks : dict[int, TrackInfo]
         Maps track_id → TrackInfo with first/last frame and centroid.
+    track_positions : dict[int, list[tuple[float, float]]]
+        Maps track_id → ordered list of (cx, cy) positions.
     """
     traj_path = path_trajectories_linked(data_dir)
     if not traj_path.exists():
-        return {}
+        return {}, {}
 
-    # Collect per-track rows sorted by frame.
     by_track: dict[int, list[dict]] = defaultdict(list)
     with open(traj_path, newline='') as fh:
         for row in csv.DictReader(fh):
@@ -164,13 +172,14 @@ def _load_track_info(data_dir: str) -> dict[int, TrackInfo]:
             for row in csv.DictReader(fh):
                 metrics[int(row['track_id'])] = row
 
-    result: dict[int, TrackInfo] = {}
+    tracks: dict[int, TrackInfo] = {}
+    track_positions: dict[int, list[tuple[float, float]]] = {}
     for tid, rows in by_track.items():
         rows.sort(key=lambda r: int(r['frame_idx']))
         first_row = rows[0]
         last_row  = rows[-1]
         n_frames  = int(metrics[tid]['n_frames']) if tid in metrics else len(rows)
-        result[tid] = TrackInfo(
+        tracks[tid] = TrackInfo(
             track_id    = tid,
             first_frame = int(first_row['frame_idx']),
             last_frame  = int(last_row['frame_idx']),
@@ -180,7 +189,8 @@ def _load_track_info(data_dir: str) -> dict[int, TrackInfo]:
             last_cx     = float(last_row['cx']),
             last_cy     = float(last_row['cy']),
         )
-    return result
+        track_positions[tid] = [(float(r['cx']), float(r['cy'])) for r in rows]
+    return tracks, track_positions
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +231,47 @@ def _classify_fov(
 
 
 # ---------------------------------------------------------------------------
+# Spurious-track detection by ROI containment
+# ---------------------------------------------------------------------------
+
+def _classify_spurious_by_roi(
+    track_positions: dict[int, list[tuple[float, float]]],
+    embryo_rois: np.ndarray,
+) -> dict[int, int]:
+    """Classify tracks as spurious if all positions lie within a single embryo ROI.
+
+    A larval track that never leaves the bounding box of an unhatched embryo is
+    an artefact of the hatching process, not a true larval trajectory.  Such
+    tracks are identified by checking whether *every* (cx, cy) position of the
+    track falls inside at least one embryo ROI box.
+
+    Parameters
+    ----------
+    track_positions : dict[int, list[tuple[float, float]]]
+        Maps track_id → ordered list of (cx, cy) positions.
+    embryo_rois : np.ndarray
+        Shape (N, 4), each row ``[x1, y1, x2, y2]`` in full-image pixel coords.
+
+    Returns
+    -------
+    dict[int, int]
+        Maps track_id → roi_index for each spurious track.  The roi_index
+        corresponds to the row index of the containing embryo ROI in
+        *embryo_rois* and matches the embryo ``roi_id`` in ``hatch_frames.json``.
+    """
+    result: dict[int, int] = {}
+    for tid, positions in track_positions.items():
+        if not positions:
+            continue
+        for roi_idx, roi in enumerate(embryo_rois):
+            x1, y1, x2, y2 = float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])
+            if all(x1 <= cx <= x2 and y1 <= cy <= y2 for cx, cy in positions):
+                result[tid] = roi_idx
+                break
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Embryo → track matching
 # ---------------------------------------------------------------------------
 
@@ -232,16 +283,15 @@ def _dist(ax: float, ay: float, bx: float, by: float) -> float:
 def _match_embryos_to_tracks(
     embryos: list[dict],
     tracks: dict[int, TrackInfo],
+    spurious_ids: set[int],
     match_radius: float,
     hatch_window: int,
-    min_track_frames: int,
-) -> tuple[dict[int, int], set[int]]:
+) -> dict[int, int]:
     """Match each embryo to its primary larval track.
 
     For each embryo with a valid hatch frame, candidate tracks are those whose
-    first appearance falls within *hatch_window* frames of the hatch event.
-    Candidates shorter than *min_track_frames* within *match_radius* of the
-    embryo are labelled spurious.  The nearest non-spurious candidate within
+    first appearance falls within *hatch_window* frames of the hatch event and
+    are not in *spurious_ids*.  The nearest non-spurious candidate within
     *match_radius* is assigned as the primary track.
 
     Matching is greedy: embryos are processed in hatch-frame order and each
@@ -253,35 +303,30 @@ def _match_embryos_to_tracks(
         Records from hatch_frames.json.
     tracks : dict[int, TrackInfo]
         All track endpoint summaries.
+    spurious_ids : set[int]
+        Track IDs pre-classified as spurious (excluded from matching).
     match_radius : float
         Maximum embryo-to-track-start distance for a valid match (px).
     hatch_window : int
         Frames either side of hatching_at_frame to search for candidates.
-    min_track_frames : int
-        Tracks below this length are considered spurious if near the embryo.
 
     Returns
     -------
-    embryo_to_track : dict[int, int]
+    dict[int, int]
         Maps embryo roi_id → primary track_id.
-    spurious_ids : set[int]
-        Track IDs classified as spurious hatching artefacts.
     """
-    # Sort embryos by hatch frame (unhatched embryos last).
     def _sort_key(e: dict) -> int:
         h = e.get('hatching_at_frame')
         return h if (h is not None and h >= 0) else 10_000_000
 
     embryos_sorted = sorted(embryos, key=_sort_key)
-
-    available = set(tracks.keys())
+    available = set(tracks.keys()) - spurious_ids
     embryo_to_track: dict[int, int] = {}
-    spurious_ids:    set[int]       = set()
 
     for emb in embryos_sorted:
         hatch_f = emb.get('hatching_at_frame', -1)
         if hatch_f < 0:
-            continue  # embryo did not hatch — nothing to match
+            continue
 
         ecx, ecy = float(emb['cx']), float(emb['cy'])
         lo, hi   = hatch_f - hatch_window, hatch_f + hatch_window
@@ -290,27 +335,15 @@ def _match_embryos_to_tracks(
             t for tid, t in tracks.items()
             if tid in available and lo <= t.first_frame <= hi
         ]
+        candidates.sort(key=lambda t: _dist(ecx, ecy, t.first_cx, t.first_cy))
 
-        # Classify spurious candidates for this embryo.
         for t in candidates:
-            d = _dist(ecx, ecy, t.first_cx, t.first_cy)
-            if d <= match_radius and t.n_frames < min_track_frames:
-                spurious_ids.add(t.track_id)
-
-        # Non-spurious candidates sorted by distance.
-        non_spurious = [
-            t for t in candidates
-            if t.track_id not in spurious_ids
-        ]
-        non_spurious.sort(key=lambda t: _dist(ecx, ecy, t.first_cx, t.first_cy))
-
-        for t in non_spurious:
             if _dist(ecx, ecy, t.first_cx, t.first_cy) <= match_radius:
                 embryo_to_track[emb['roi_id']] = t.track_id
                 available.discard(t.track_id)
                 break
 
-    return embryo_to_track, spurious_ids
+    return embryo_to_track
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +355,7 @@ def _build_worm_records(
     tracks: dict[int, TrackInfo],
     embryo_to_track: dict[int, int],
     spurious_ids: set[int],
+    track_to_roi: Optional[dict[int, int]] = None,
 ) -> tuple[list[WormRecord], dict[int, int]]:
     """Assemble WormRecord list and the track_id → worm_id mapping.
 
@@ -340,6 +374,10 @@ def _build_worm_records(
         Embryo roi_id → primary track_id.
     spurious_ids : set[int]
         Track IDs to exclude from worm_id assignment.
+    track_to_roi : dict[int, int] or None
+        Maps spurious track_id → embryo roi_index (from
+        ``_classify_spurious_by_roi``).  Used to count spurious tracks per
+        embryo.  When *None*, all per-embryo spurious counts are 0.
 
     Returns
     -------
@@ -347,31 +385,18 @@ def _build_worm_records(
     track_to_worm : dict[int, int]
         Maps track_id → worm_id for writing worm_tracks.csv.
     """
-    embryo_by_roi = {e['roi_id']: e for e in embryos}
     track_to_worm: dict[int, int] = {}
     worm_records:  list[WormRecord] = []
     assigned_tracks: set[int] = set()
     worm_id = 1
 
-    # Count spurious tracks per embryo.
+    # Count spurious tracks per embryo roi_id using the ROI-containment mapping.
     spurious_per_embryo: dict[int, int] = defaultdict(int)
-    # A spurious track belongs to an embryo if it was found near that embryo.
-    # We rebuild this from the matching logic: for each spurious track, find
-    # the nearest embryo within hatch context.
-    for emb in embryos:
-        hatch_f = emb.get('hatching_at_frame', -1)
-        if hatch_f < 0:
-            continue
-        ecx, ecy = float(emb['cx']), float(emb['cy'])
+    if track_to_roi:
         for tid in spurious_ids:
-            t = tracks.get(tid)
-            if t is None:
-                continue
-            lo, hi = hatch_f - 50, hatch_f + 50  # use default window here
-            if lo <= t.first_frame <= hi:
-                d = _dist(ecx, ecy, t.first_cx, t.first_cy)
-                if d <= 80:  # match_radius default — already filtered upstream
-                    spurious_per_embryo[emb['roi_id']] += 1
+            roi_idx = track_to_roi.get(tid)
+            if roi_idx is not None:
+                spurious_per_embryo[roi_idx] += 1
 
     # 1. Matched embryos.
     def _hatch_sort(e: dict) -> int:
@@ -602,10 +627,6 @@ def main() -> None:
         help='Frames either side of hatch event to search for candidates (default: 50)',
     )
     parser.add_argument(
-        '--min-track-frames', type=int, default=10,
-        help='Tracks shorter than this are considered spurious (default: 10)',
-    )
-    parser.add_argument(
         '--fov-boundary', type=int, default=50,
         help='Pixel distance from image edge for FOV detection (default: 50)',
     )
@@ -634,9 +655,9 @@ def main() -> None:
     else:
         print("No hatch_frames.json found — proceeding with tracks only")
 
-    # Load track endpoint summaries.
+    # Load track endpoint summaries and per-track position lists.
     print("Loading track info from trajectories_linked.csv ...")
-    tracks = _load_track_info(data_dir)
+    tracks, track_positions = _load_track_info(data_dir)
     if not tracks:
         print("No tracks found; nothing to aggregate.", file=sys.stderr)
         sys.exit(1)
@@ -649,25 +670,36 @@ def main() -> None:
         n_return  = sum(1 for t in tracks.values() if t.fov_return)
         print(f"  FOV exits: {n_left}   FOV returns: {n_return}")
 
+    # Spurious-track detection by ROI containment.
+    track_to_roi: dict[int, int] = {}
+    embryo_rois_path = path_embryo_rois_fixed(data_dir)
+    if embryo_rois_path.exists():
+        embryo_rois = np.load(embryo_rois_path)
+        track_to_roi = _classify_spurious_by_roi(track_positions, embryo_rois)
+        print(f"  {len(track_to_roi)} spurious tracks (contained within embryo ROIs)")
+    else:
+        print("  rois_fixed.npy not found; skipping ROI-containment spurious detection",
+              file=sys.stderr)
+
+    spurious_ids: set[int] = set(track_to_roi.keys())
+
     # Embryo → track matching.
     embryo_to_track: dict[int, int] = {}
-    spurious_ids:    set[int]       = set()
     if embryos:
         print("Matching embryos to tracks ...")
-        embryo_to_track, spurious_ids = _match_embryos_to_tracks(
+        embryo_to_track = _match_embryos_to_tracks(
             embryos, tracks,
-            match_radius    = args.match_radius,
-            hatch_window    = args.hatch_window,
-            min_track_frames = args.min_track_frames,
+            spurious_ids = spurious_ids,
+            match_radius = args.match_radius,
+            hatch_window = args.hatch_window,
         )
         print(f"  {len(embryo_to_track)} embryo→track matches")
-        print(f"  {len(spurious_ids)} spurious tracks identified")
         for roi_id, tid in sorted(embryo_to_track.items()):
             print(f"    embryo {roi_id} → track {tid}")
 
     # Build worm records and track→worm mapping.
     worm_records, track_to_worm = _build_worm_records(
-        embryos, tracks, embryo_to_track, spurious_ids,
+        embryos, tracks, embryo_to_track, spurious_ids, track_to_roi,
     )
     print(f"Assigned {len(worm_records)} worm IDs "
           f"({len(track_to_worm)} tracks included, "

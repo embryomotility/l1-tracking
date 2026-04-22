@@ -251,6 +251,13 @@ def path_validation_tracking(dataset_dir: Path) -> Path:
     return fout
 
 
+def path_validation_worm_tracks(dataset_dir: Path) -> Path:
+    """Return the path to the per-worm trajectory validation figure."""
+    fout = Path(dataset_dir) / 'validation' / 'worm_tracks.svg'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
 def setup_logging(dataset_dir: Path, name: Optional[str] = None) -> logging.Logger:
     level_str = os.getenv('LOG_LEVEL', 'INFO')
     level = getattr(logging, level_str.upper(), logging.INFO)

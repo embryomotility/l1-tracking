@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -10,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.aggregate_embryo_tracks import (
     TrackInfo,
     _classify_fov,
+    _classify_spurious_by_roi,
     _dist,
     _match_embryos_to_tracks,
     _build_worm_records,
@@ -112,6 +114,58 @@ class TestClassifyFov:
 
 
 # ---------------------------------------------------------------------------
+# _classify_spurious_by_roi
+# ---------------------------------------------------------------------------
+
+class TestClassifySPuriousByRoi:
+    # Single ROI: [x1, y1, x2, y2] = [100, 100, 300, 300]
+    _ROI = np.array([[100.0, 100.0, 300.0, 300.0]])
+
+    def test_fully_contained_track_is_spurious(self) -> None:
+        positions = {1: [(150.0, 150.0), (200.0, 200.0), (250.0, 250.0)]}
+        result = _classify_spurious_by_roi(positions, self._ROI)
+        assert result == {1: 0}
+
+    def test_track_leaving_roi_not_spurious(self) -> None:
+        positions = {1: [(150.0, 150.0), (400.0, 400.0)]}
+        result = _classify_spurious_by_roi(positions, self._ROI)
+        assert result == {}
+
+    def test_track_on_roi_boundary_is_spurious(self) -> None:
+        positions = {1: [(100.0, 100.0), (300.0, 300.0)]}
+        result = _classify_spurious_by_roi(positions, self._ROI)
+        assert result == {1: 0}
+
+    def test_empty_positions_not_spurious(self) -> None:
+        positions = {1: []}
+        result = _classify_spurious_by_roi(positions, self._ROI)
+        assert result == {}
+
+    def test_multiple_rois_assigns_correct_index(self) -> None:
+        rois = np.array([
+            [100.0, 100.0, 300.0, 300.0],  # roi 0
+            [500.0, 500.0, 700.0, 700.0],  # roi 1
+        ])
+        positions = {
+            1: [(150.0, 150.0), (200.0, 200.0)],   # inside roi 0
+            2: [(550.0, 550.0), (600.0, 600.0)],   # inside roi 1
+            3: [(150.0, 150.0), (600.0, 600.0)],   # spans both → not spurious
+        }
+        result = _classify_spurious_by_roi(positions, rois)
+        assert result == {1: 0, 2: 1}
+        assert 3 not in result
+
+    def test_single_position_contained(self) -> None:
+        positions = {1: [(200.0, 200.0)]}
+        result = _classify_spurious_by_roi(positions, self._ROI)
+        assert result == {1: 0}
+
+    def test_no_tracks_returns_empty(self) -> None:
+        result = _classify_spurious_by_roi({}, self._ROI)
+        assert result == {}
+
+
+# ---------------------------------------------------------------------------
 # _match_embryos_to_tracks
 # ---------------------------------------------------------------------------
 
@@ -120,47 +174,41 @@ class TestMatchEmbryosToTracks:
         emb = [_make_embryo(0, cx=200.0, cy=200.0, hatching_at_frame=10)]
         trk = {1: _make_track(1, first_frame=10, first_cx=200.0, first_cy=200.0,
                                n_frames=50)}
-        e2t, spurious = _match_embryos_to_tracks(
-            emb, trk, match_radius=80, hatch_window=50, min_track_frames=10
+        e2t = _match_embryos_to_tracks(
+            emb, trk, spurious_ids=set(), match_radius=80, hatch_window=50
         )
         assert e2t == {0: 1}
-        assert spurious == set()
 
     def test_no_match_outside_radius(self) -> None:
         emb = [_make_embryo(0, cx=200.0, cy=200.0, hatching_at_frame=10)]
         trk = {1: _make_track(1, first_frame=10, first_cx=500.0, first_cy=500.0,
                                n_frames=50)}
-        e2t, spurious = _match_embryos_to_tracks(
-            emb, trk, match_radius=80, hatch_window=50, min_track_frames=10
+        e2t = _match_embryos_to_tracks(
+            emb, trk, spurious_ids=set(), match_radius=80, hatch_window=50
         )
         assert e2t == {}
-        assert spurious == set()
 
-    def test_spurious_short_track_near_embryo(self) -> None:
+    def test_spurious_track_excluded_from_match(self) -> None:
         emb = [_make_embryo(0, cx=200.0, cy=200.0, hatching_at_frame=10)]
-        trk = {
-            1: _make_track(1, first_frame=10, first_cx=205.0, first_cy=200.0,
-                           n_frames=3),   # short → spurious
-        }
-        e2t, spurious = _match_embryos_to_tracks(
-            emb, trk, match_radius=80, hatch_window=50, min_track_frames=10
+        trk = {1: _make_track(1, first_frame=10, first_cx=205.0, first_cy=200.0,
+                               n_frames=3)}
+        e2t = _match_embryos_to_tracks(
+            emb, trk, spurious_ids={1}, match_radius=80, hatch_window=50
         )
         assert e2t == {}
-        assert 1 in spurious
 
     def test_spurious_excluded_primary_chosen(self) -> None:
         emb = [_make_embryo(0, cx=200.0, cy=200.0, hatching_at_frame=10)]
         trk = {
             1: _make_track(1, first_frame=10, first_cx=202.0, first_cy=200.0,
-                           n_frames=3),   # spurious
+                           n_frames=3),
             2: _make_track(2, first_frame=12, first_cx=210.0, first_cy=200.0,
-                           n_frames=50),  # primary
+                           n_frames=50),
         }
-        e2t, spurious = _match_embryos_to_tracks(
-            emb, trk, match_radius=80, hatch_window=50, min_track_frames=10
+        e2t = _match_embryos_to_tracks(
+            emb, trk, spurious_ids={1}, match_radius=80, hatch_window=50
         )
         assert e2t == {0: 2}
-        assert 1 in spurious
 
     def test_two_embryos_two_tracks_matched(self) -> None:
         embryos = [
@@ -173,28 +221,26 @@ class TestMatchEmbryosToTracks:
             2: _make_track(2, first_frame=20, first_cx=798.0, first_cy=802.0,
                            n_frames=50),
         }
-        e2t, spurious = _match_embryos_to_tracks(
-            embryos, trk, match_radius=80, hatch_window=50, min_track_frames=10
+        e2t = _match_embryos_to_tracks(
+            embryos, trk, spurious_ids=set(), match_radius=80, hatch_window=50
         )
         assert e2t == {0: 1, 1: 2}
-        assert spurious == set()
 
     def test_unhatched_embryo_not_matched(self) -> None:
         emb = [_make_embryo(0, cx=200.0, cy=200.0, hatching_at_frame=-1)]
         trk = {1: _make_track(1, first_frame=10, first_cx=200.0, first_cy=200.0,
                                n_frames=50)}
-        e2t, spurious = _match_embryos_to_tracks(
-            emb, trk, match_radius=80, hatch_window=50, min_track_frames=10
+        e2t = _match_embryos_to_tracks(
+            emb, trk, spurious_ids=set(), match_radius=80, hatch_window=50
         )
         assert e2t == {}
-        assert spurious == set()
 
     def test_outside_hatch_window_not_candidate(self) -> None:
         emb = [_make_embryo(0, cx=200.0, cy=200.0, hatching_at_frame=10)]
         trk = {1: _make_track(1, first_frame=200, first_cx=200.0, first_cy=200.0,
                                n_frames=50)}
-        e2t, _ = _match_embryos_to_tracks(
-            emb, trk, match_radius=80, hatch_window=50, min_track_frames=10
+        e2t = _match_embryos_to_tracks(
+            emb, trk, spurious_ids=set(), match_radius=80, hatch_window=50
         )
         assert e2t == {}
 
@@ -206,10 +252,9 @@ class TestMatchEmbryosToTracks:
         ]
         trk = {1: _make_track(1, first_frame=10, first_cx=202.0, first_cy=200.0,
                                n_frames=50)}
-        e2t, _ = _match_embryos_to_tracks(
-            embryos, trk, match_radius=80, hatch_window=50, min_track_frames=10
+        e2t = _match_embryos_to_tracks(
+            embryos, trk, spurious_ids=set(), match_radius=80, hatch_window=50
         )
-        # Track 1 should be assigned to embryo 0 (nearer), not both.
         assert len(e2t) == 1
         assert e2t.get(0) == 1
 
@@ -248,6 +293,17 @@ class TestBuildWormRecords:
         records, t2w = _build_worm_records(emb, trk, e2t, {1})
         assert 1 not in t2w
         assert 2 in t2w
+
+    def test_spurious_count_from_track_to_roi(self) -> None:
+        emb = [_make_embryo(0, hatching_at_frame=10)]
+        trk = {
+            1: _make_track(1, first_frame=10, n_frames=3),  # spurious, roi 0
+            2: _make_track(2, first_frame=10, n_frames=50), # primary
+        }
+        e2t = {0: 2}
+        track_to_roi = {1: 0}  # track 1 contained in embryo roi 0
+        records, _ = _build_worm_records(emb, trk, e2t, {1}, track_to_roi)
+        assert records[0].n_spurious_tracks == 1
 
     def test_pre_existing_track_flagged(self) -> None:
         trk = {1: _make_track(1, first_frame=0, last_frame=100)}

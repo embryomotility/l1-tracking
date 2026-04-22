@@ -49,7 +49,7 @@ from tqdm import tqdm
 # Allow running from the repo root without install
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tracking import path_larval_masks, path_embryo_masks
+from tracking import path_larval_masks
 from tracking.tracker import DetectionParser, Tracker
 from tracking.aux import (
     setup_logging,
@@ -150,13 +150,11 @@ def run(
     all_skel_rows: list[dict] = []
 
     def _load_combined(frame_idx: int) -> list:
-        """Load and merge embryo + larval detections for *frame_idx*."""
-        emb_path  = path_embryo_masks(frame_idx, data_dir)
+        """Load larval detections for *frame_idx*."""
         larv_path = path_larval_masks(frame_idx, data_dir)
         _empty = {"boxes": [], "labels": [], "masks": []}
-        emb_payload  = json.loads(emb_path.read_text())  if emb_path.exists()  else _empty
         larv_payload = json.loads(larv_path.read_text()) if larv_path.exists() else _empty
-        return parser.parse_combined(emb_payload, larv_payload)
+        return parser.parse_frame_json(larv_payload)
 
     logger.info('Initializing tracks from frame 0 (embryo + larval detections)...')
     frame0_dets = _load_combined(0)
