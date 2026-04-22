@@ -186,9 +186,12 @@ def render_flag_frame(
     np.ndarray
         Composed BGR canvas (info panel / image / keymap).
     """
-    gray          = _normalize_frame(frame)
-    bgr_full      = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-    bgr_scaled, _ = _scale_to_fit(bgr_full, DISPLAY_MAX)
+    gray     = _normalize_frame(frame)
+    bgr_full = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    h, w     = bgr_full.shape[:2]
+    interp   = cv2.INTER_LINEAR if scale >= 1.0 else cv2.INTER_AREA
+    bgr_scaled = cv2.resize(bgr_full, (int(w * scale), int(h * scale)),
+                            interpolation=interp)
 
     if show_rois and boxes is not None and len(boxes) > 0:
         frame_panel = _draw_detections(bgr_scaled, boxes, masks, labels, scale)
@@ -251,6 +254,8 @@ def main() -> None:
     )
     parser.add_argument("-d", "--data-dir", dest="data_dir", required=True,
                         help="Root data directory")
+    parser.add_argument("--zoom", dest="zoom", type=float, default=1.0,
+                        help="Display zoom factor relative to fit-to-screen (default: 1.0)")
     args = parser.parse_args()
 
     data_dir = args.data_dir
@@ -269,8 +274,9 @@ def main() -> None:
     img_shape = reader.img_shape
     print(f"  n_frames={n_frames}  shape={img_shape}")
 
-    first_frame = reader.get_frame(0)
-    _, scale    = _scale_to_fit(_normalize_frame(first_frame), DISPLAY_MAX)
+    base_scale = min(DISPLAY_MAX / img_shape[0], DISPLAY_MAX / img_shape[1], 1.0)
+    scale      = base_scale * args.zoom
+    print(f"  Display scale: {scale:.3f}x (zoom={args.zoom}, base={base_scale:.3f})")
 
     frame_idx = 0
     show_rois = True

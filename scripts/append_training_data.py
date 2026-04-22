@@ -215,10 +215,12 @@ def append(
     if all_frames:
         frames = _discover_frames(ann_dir)
 
-    # Assign the entire dataset to one split to prevent leakage between
-    # nearly-identical consecutive frames.
     rng = random.Random(seed ^ hash(str(data_dir)))
-    split = 'test' if rng.random() < test_fraction else 'train'
+    # For larva, split per-frame; for embryo, split per-dataset to avoid
+    # leakage between nearly-identical consecutive frames.
+    dataset_split: str | None = None
+    if detector == 'embryo':
+        dataset_split = 'test' if rng.random() < test_fraction else 'train'
 
     grid = NDTiffGrid(data_dir / 'bf_pointer')
     today = date.today().isoformat()
@@ -237,6 +239,9 @@ def append(
         if ann is None:
             skipped_empty += 1
             continue
+        split = dataset_split if dataset_split is not None else (
+            'test' if rng.random() < test_fraction else 'train'
+        )
         x_dir = out_dir / f'{split}_x'
         y_dir = out_dir / f'{split}_y'
         tag = f'{next_idx:04d}'

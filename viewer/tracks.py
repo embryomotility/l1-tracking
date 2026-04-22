@@ -9,12 +9,8 @@ class labels loaded from <data_dir>/processing/.
 A background thread pool pre-fetches frames in the direction of navigation
 to hide disk I/O (Dask lazy-load + 4-tile stitch) from the render loop.
 
-Press ``b`` to toggle between the raw frame and the background-subtracted
-image that is actually passed to the detector.  If ``--background`` is not
-supplied the background is computed on-the-fly from the first 100 frames.
-
 Usage:
-    python viewer/tracks.py -d <data_dir> [--background /path/to/bg.npy] [--display-max 1800] [--zoom 1.0]
+    python viewer/tracks.py -d <data_dir> [--display-max 1800] [--zoom 1.0]
 """
 
 import argparse
@@ -33,7 +29,7 @@ import numpy as np
 # Allow running from the repo root without an install step.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tracking import path_rois, path_masks_frame, path_labels_frame, path_bf_pointer
+from tracking import path_larval_rois, path_larval_masks, path_larval_labels, path_bf_pointer
 from tracking.aux import path_trajectories
 from tracking.detection import decode_masks, tighten_boxes
 from pipemanager.imgstruct import NDTiffGrid
@@ -68,10 +64,9 @@ KEY_QUIT          = ord("q")
 KEY_TOGGLE_ROIS   = ord("r")
 KEY_PREV_FRAME    = ord("j")
 KEY_NEXT_FRAME    = ord("k")
-KEY_TOGGLE_BG     = ord("b")
 KEY_TOGGLE_TRACKS = ord("t")
 
-KEYMAP_LABEL = "j/k: prev/next  r: ROIs  t: tracks  b: bg-sub  q: quit"
+KEYMAP_LABEL = "j/k: prev/next  r: ROIs  t: tracks  q: quit"
 
 # Number of frames of trajectory trail to draw behind current position.
 _TRAIL_LEN = 30
@@ -84,9 +79,6 @@ _TRACK_COLORS: list[tuple[int, int, int]] = [
     (200, 200, 200), (128,   0, 255), (  0, 128, 255), (255, 128,   0),
     (  0, 255, 128), (128, 255,   0), (255,   0, 128), (  0,   0, 180),
 ]
-
-# Number of frames averaged to compute background on-the-fly.
-_NUM_BG_FRAMES = 100
 
 # ---------------------------------------------------------------------------
 # Prefetching frame reader
@@ -382,10 +374,9 @@ def _load_detections(
         ``masks``  : uint8 array ``[N, H, W]`` or ``None``
         ``labels`` : int array ``[N]`` (1=embryo, 2=larva) or ``None``
     """
-    # path_rois schema has no .npy suffix — np.save appends it automatically.
-    rois_path   = path_rois(frame_idx, data_dir)
-    masks_path  = path_masks_frame(frame_idx, data_dir)
-    labels_path = path_labels_frame(frame_idx, data_dir)
+    rois_path   = path_larval_rois(frame_idx, data_dir)
+    masks_path  = path_larval_masks(frame_idx, data_dir)
+    labels_path = path_larval_labels(frame_idx, data_dir)
 
     boxes  = np.load(str(rois_path))   if rois_path.exists()   else None
     labels = np.load(str(labels_path)) if labels_path.exists() else None
@@ -483,8 +474,7 @@ def _draw_detections(
     n = len(boxes)
 
     for i in range(n):
-        lbl   = int(labels[i]) if labels is not None else 0
-        color = LABEL_COLORS.get(lbl, DEFAULT_COLOR)
+        color = LABEL_COLORS[2]  # all detections are larvae
         x1, y1, x2, y2 = (boxes[i] * scale).astype(int)
         if masks is not None and i < len(masks):
             roi_view = overlay[y1:y2, x1:x2]
@@ -499,12 +489,10 @@ def _draw_detections(
     result = cv2.addWeighted(bgr, 0.6, overlay, 0.4, 0)
 
     for i in range(n):
-        lbl       = int(labels[i]) if labels is not None else 0
-        color     = LABEL_COLORS.get(lbl, DEFAULT_COLOR)
-        lbl_str   = LABEL_NAMES.get(lbl, "?")
+        color = LABEL_COLORS[2]  # all detections are larvae
         x1, y1, x2, y2 = (boxes[i] * scale).astype(int)
         cv2.rectangle(result, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(result, f"{lbl_str}{i}", (x1, max(y1 - 5, 10)),
+        cv2.putText(result, f"L{i}", (x1, max(y1 - 5, 10)),
                     FONT, FONT_SCALE, color, FONT_THICKNESS, cv2.LINE_AA)
 
     return result
@@ -520,7 +508,6 @@ def _make_info_panel(
     img_shape: tuple[int, int],
     show_rois: bool,
     n_dets: Optional[int],
-    show_bg: bool,
     show_tracks: bool = False,
     n_tracks: Optional[int] = None,
 ) -> np.ndarray:
@@ -540,8 +527,6 @@ def _make_info_panel(
         Whether the ROI overlay is active.
     n_dets : int or None
         Number of detections on this frame, or ``None`` if unavailable.
-    show_bg : bool
-        Whether the background-subtracted image is shown.
     show_tracks : bool
         Whether the track overlay is active.
     n_tracks : int or None
@@ -554,8 +539,7 @@ def _make_info_panel(
     """
     panel = np.full((INFO_PANEL_HEIGHT, width, 3), COLOR_BG, dtype=np.uint8)
     h, w  = img_shape
-    bg_tag = "  [BG-SUB]" if show_bg else ""
-    line1  = f"Frame: {frame_idx}/{n_frames - 1}  |  Image: {w}x{h}{bg_tag}"
+    line1  = f"Frame: {frame_idx}/{n_frames - 1}  |  Image: {w}x{h}"
 
     roi_tag = f"ROIs: {'ON' if show_rois else 'OFF'}"
     if n_dets is not None:
@@ -565,8 +549,7 @@ def _make_info_panel(
         trk_tag += f" ({n_tracks})"
     line2 = f"{roi_tag}  |  {trk_tag}"
 
-    cv2.putText(panel, line1, (8, 17), FONT, FONT_SCALE,
-                (0, 200, 255) if show_bg else COLOR_TEXT,
+    cv2.putText(panel, line1, (8, 17), FONT, FONT_SCALE, COLOR_TEXT,
                 FONT_THICKNESS, cv2.LINE_AA)
     cv2.putText(panel, line2, (8, 38), FONT, FONT_SCALE,
                 COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
@@ -605,15 +588,13 @@ def render_frame(
     show_tracks: bool = False,
     by_frame: Optional[dict] = None,
     by_track: Optional[dict] = None,
-    show_bg: bool = False,
 ) -> np.ndarray:
     """Compose the full display canvas for one frame.
 
     Parameters
     ----------
     frame : np.ndarray
-        Grayscale frame (uint8 or uint16).  Pass the bg-subtracted frame when
-        *show_bg* is ``True`` so the info panel tag matches the image content.
+        Grayscale frame (uint8 or uint16).
     scale : float
         Display scale factor (pre-computed once from the first frame).
     frame_idx : int
@@ -636,8 +617,6 @@ def render_frame(
         Per-frame trajectory lookup (from ``_load_trajectories``).
     by_track : dict or None
         Per-track trajectory lookup (from ``_load_trajectories``).
-    show_bg : bool
-        Whether *frame* is the background-subtracted detector input.
 
     Returns
     -------
@@ -659,12 +638,12 @@ def render_frame(
     if show_tracks and by_frame is not None and by_track is not None:
         frame_panel = _draw_tracks(frame_panel, frame_idx, by_frame, by_track, scale)
 
-    width    = frame_panel.shape[1]
-    n_dets   = len(boxes) if boxes is not None else None
+    width  = frame_panel.shape[1]
+    n_dets = len(boxes) if boxes is not None else None
     n_tracks = len(by_frame.get(frame_idx, [])) if by_frame is not None else None
 
     info_panel   = _make_info_panel(width, frame_idx, n_frames, img_shape,
-                                    show_rois, n_dets, show_bg,
+                                    show_rois, n_dets,
                                     show_tracks=show_tracks, n_tracks=n_tracks)
     keymap_panel = _make_keymap_panel(width)
 
@@ -673,31 +652,6 @@ def render_frame(
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-
-def _compute_background(grid: NDTiffGrid, n_frames: int = _NUM_BG_FRAMES) -> np.ndarray:
-    """Compute a background image by averaging randomly sampled frames from the last third.
-
-    Parameters
-    ----------
-    grid : NDTiffGrid
-        Raw (no-background) grid to sample from.
-    n_frames : int
-        Number of frames to average.
-
-    Returns
-    -------
-    np.ndarray
-        Float32 background array with shape ``(H, W)``.
-    """
-    total = grid.sequence_size()
-    start = total - total // 3
-    pool = list(range(start, total))
-    n = min(n_frames, len(pool))
-    indices = sorted(np.random.choice(pool, size=n, replace=False).tolist())
-    print(f"  Computing background from {n} frames sampled from last third ({start}–{total - 1}) ...")
-    stack = np.stack([grid._get_raw(i) for i in indices], axis=0)
-    return stack.mean(axis=0).astype(np.float32)
-
 
 def main() -> None:
     """Parse arguments and run the interactive frame viewer."""
@@ -723,16 +677,6 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--background",
-        dest="background",
-        default=None,
-        help=(
-            "Path to a pre-computed background .npy file for bg-subtracted "
-            "view (press b to toggle).  When omitted the background is "
-            "computed on-the-fly from the first 100 frames."
-        ),
-    )
-    parser.add_argument(
         "--zoom",
         dest="zoom",
         type=float,
@@ -751,18 +695,7 @@ def main() -> None:
         print(f"Error opening image data: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    # Build the background-subtracted grid for the detector-input view.
-    if args.background is not None:
-        bg = np.load(args.background).astype(np.float32)
-        print(f"  Loaded background from {args.background}")
-    else:
-        bg = _compute_background(raw_grid)
-
-    bg_grid = NDTiffGrid(bf_path, background=bg)
-
     reader    = FrameReader(raw_grid)
-    bg_reader = FrameReader(bg_grid)
-
     n_frames  = reader.n_frames
     img_shape = reader.img_shape
     img_h, img_w = img_shape
@@ -783,22 +716,19 @@ def main() -> None:
 
     frame_idx   = 0
     show_rois   = True
-    show_bg     = False
     show_tracks = False
     boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
     cv2.namedWindow("tracks_viewer", cv2.WINDOW_AUTOSIZE)
 
     while True:
-        active_reader = bg_reader if show_bg else reader
         canvas = render_frame(
-            active_reader.get_frame(frame_idx),
+            reader.get_frame(frame_idx),
             scale, frame_idx, n_frames, img_shape,
             show_rois, boxes, masks, labels,
             show_tracks=show_tracks,
             by_frame=by_frame,
             by_track=by_track,
-            show_bg=show_bg,
         )
         cv2.imshow("tracks_viewer", canvas)
 
@@ -810,8 +740,6 @@ def main() -> None:
             show_rois = not show_rois
         elif key == KEY_TOGGLE_TRACKS:
             show_tracks = not show_tracks
-        elif key == KEY_TOGGLE_BG:
-            show_bg = not show_bg
         elif key == KEY_NEXT_FRAME:
             frame_idx = min(frame_idx + 1, n_frames - 1)
             boxes, masks, labels = _load_detections(frame_idx, data_dir)
@@ -820,7 +748,6 @@ def main() -> None:
             boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
     reader.close()
-    bg_reader.close()
     cv2.destroyAllWindows()
 
 

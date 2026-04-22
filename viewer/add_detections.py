@@ -29,8 +29,7 @@ All drawn boxes and masks are written to::
     <data_dir>/processing/larval/labels/labels_{:04d}.npy
 
 Usage:
-    python viewer/add_detections.py -d <data_dir> [--background /path/to/bg.npy]
-                                    [--sample N] [--seed SEED]
+    python viewer/add_detections.py -d <data_dir> [--sample N] [--seed SEED]
 """
 
 import argparse
@@ -55,7 +54,6 @@ from tracking import (
 from tracking.detection import decode_masks_list, encode_masks_list, tighten_boxes
 from viewer.tracks import (
     FrameReader,
-    _compute_background,
     _normalize_frame,
     COLOR_BG,
     COLOR_TEXT,
@@ -75,7 +73,6 @@ from pipemanager.imgstruct import NDTiffGrid
 KEY_QUIT          = ord("q")
 KEY_PREV_FRAME    = ord("j")
 KEY_NEXT_FRAME    = ord("k")
-KEY_TOGGLE_BG     = ord("b")
 KEY_TOGGLE_MASKS  = ord("t")
 KEY_BRUSH_MODE    = ord("e")
 KEY_BRUSH_BIGGER  = ord("]")
@@ -336,6 +333,8 @@ def _paint_mask(
     mx = fx - box.x1_full
     my = fy - box.y1_full
 
+    if not box.mask.flags['C_CONTIGUOUS']:
+        box.mask = np.ascontiguousarray(box.mask)
     cv2.circle(box.mask, (mx, my), state.brush_radius, paint_value, -1)
     np.clip(box.mask, 0, 1, out=box.mask)
     state.dirty = True
@@ -603,7 +602,6 @@ def render_add_frame(
     flagged_frames: list[int],
     frame_cursor: int,
     img_shape: tuple[int, int],
-    show_bg: bool = False,
 ) -> np.ndarray:
     """Compose the full display canvas for the add-detections tool.
 
@@ -621,8 +619,6 @@ def render_add_frame(
         Index of the current frame within *flagged_frames*.
     img_shape : tuple of (H, W)
         Original image dimensions.
-    show_bg : bool
-        Whether *frame* is the background-subtracted detector input.
 
     Returns
     -------
@@ -669,7 +665,6 @@ def render_add_frame(
 
     # Info panel.
     panel = np.full((INFO_PANEL_HEIGHT, width, 3), COLOR_BG, dtype=np.uint8)
-    bg_tag = "  [BG-SUB]" if show_bg else ""
     if state.brush_mode:
         paint_label = "ERASE" if state.brush_paint_value == 0 else "PAINT"
         mode_tag = (
@@ -681,7 +676,7 @@ def render_add_frame(
         mode_tag = ""
     line1 = (
         f"Flagged {frame_cursor + 1}/{len(flagged_frames)}  "
-        f"[Frame {frame_idx}]  |  Image: {img_w}x{img_h}{bg_tag}{mode_tag}"
+        f"[Frame {frame_idx}]  |  Image: {img_w}x{img_h}{mode_tag}"
     )
     masks_tag = "ON" if state.show_masks else "OFF"
     line2 = (
@@ -689,8 +684,7 @@ def render_add_frame(
         f"  |  Masks: {masks_tag}"
     )
     cv2.putText(panel, line1, (8, 17), FONT, FONT_SCALE,
-                (0, 200, 255) if show_bg else COLOR_TEXT,
-                FONT_THICKNESS, cv2.LINE_AA)
+                COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
     cv2.putText(panel, line2, (8, 38), FONT, FONT_SCALE,
                 COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
 
@@ -859,8 +853,6 @@ def main() -> None:
     )
     parser.add_argument("-d", "--data-dir", dest="data_dir", required=True,
                         help="Root data directory")
-    parser.add_argument("--background", dest="background", default=None,
-                        help="Path to pre-computed background .npy file")
     parser.add_argument("--zoom", dest="zoom", type=float, default=2.0,
                         help="Display zoom factor relative to fit-to-screen (default: 2.0)")
     parser.add_argument("--sample", dest="sample", type=int, default=None,
@@ -902,16 +894,7 @@ def main() -> None:
         print(f"Error opening image data: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    if args.background is not None:
-        bg = np.load(args.background).astype(np.float32)
-        print(f"  Loaded background from {args.background}")
-    else:
-        bg = _compute_background(raw_grid)
-
-    bg_grid = NDTiffGrid(bf_path, background=bg)
-
-    reader    = FrameReader(raw_grid)
-    bg_reader = FrameReader(bg_grid)
+    reader = FrameReader(raw_grid)
 
     n_frames  = reader.n_frames
     img_shape = reader.img_shape  # (H, W)
@@ -924,7 +907,6 @@ def main() -> None:
 
     frame_cursor = 0
     frame_idx    = flagged_frames[frame_cursor]
-    show_bg      = False
 
     state = AppState(scale=scale, img_h=img_h, img_w=img_w)
     state.current_frame  = reader.get_frame(frame_idx)
@@ -936,11 +918,10 @@ def main() -> None:
     cv2.setMouseCallback("add_detections", make_mouse_cb(state))
 
     while True:
-        active_frame = bg_reader.get_frame(frame_idx) if show_bg else state.current_frame
         canvas = render_add_frame(
-            active_frame, state,
+            state.current_frame, state,
             frame_idx, flagged_frames, frame_cursor,
-            img_shape, show_bg=show_bg,
+            img_shape,
         )
         cv2.imshow("add_detections", canvas)
         state.needs_redraw = False
@@ -956,8 +937,6 @@ def main() -> None:
             if state.dirty:
                 _save_frame(frame_idx, state.committed_boxes, data_dir, img_h, img_w)
             break
-        elif key == KEY_TOGGLE_BG:
-            show_bg = not show_bg
         elif key == KEY_TOGGLE_MASKS:
             state.show_masks = not state.show_masks
         elif key == KEY_BRUSH_MODE:
@@ -1034,7 +1013,6 @@ def main() -> None:
                           f"for frame {frame_idx}.")
 
     reader.close()
-    bg_reader.close()
     cv2.destroyAllWindows()
 
 
