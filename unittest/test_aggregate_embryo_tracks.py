@@ -121,20 +121,35 @@ class TestClassifySPuriousByRoi:
     # Single ROI: [x1, y1, x2, y2] = [100, 100, 300, 300]
     _ROI = np.array([[100.0, 100.0, 300.0, 300.0]])
 
-    def test_fully_contained_track_is_spurious(self) -> None:
-        positions = {1: [(150.0, 150.0), (200.0, 200.0), (250.0, 250.0)]}
+    def test_starts_inside_low_displacement_is_spurious(self) -> None:
+        # First position inside ROI; max displacement ~14px < default 50.
+        positions = {1: [(150.0, 150.0), (155.0, 155.0), (160.0, 160.0)]}
         result = _classify_spurious_by_roi(positions, self._ROI)
         assert result == {1: 0}
 
-    def test_track_leaving_roi_not_spurious(self) -> None:
+    def test_starts_inside_high_displacement_not_spurious(self) -> None:
+        # First position inside ROI but track disperses well beyond max_displacement.
         positions = {1: [(150.0, 150.0), (400.0, 400.0)]}
         result = _classify_spurious_by_roi(positions, self._ROI)
         assert result == {}
 
-    def test_track_on_roi_boundary_is_spurious(self) -> None:
-        positions = {1: [(100.0, 100.0), (300.0, 300.0)]}
+    def test_starts_outside_roi_not_spurious(self) -> None:
+        # Low displacement but first position outside the ROI → not spurious.
+        positions = {1: [(50.0, 50.0), (55.0, 55.0)]}
+        result = _classify_spurious_by_roi(positions, self._ROI)
+        assert result == {}
+
+    def test_starts_on_roi_boundary_low_displacement_is_spurious(self) -> None:
+        # First position exactly on ROI corner; only moves 14px.
+        positions = {1: [(100.0, 100.0), (110.0, 110.0)]}
         result = _classify_spurious_by_roi(positions, self._ROI)
         assert result == {1: 0}
+
+    def test_custom_max_displacement(self) -> None:
+        # Displacement of ~14px; spurious at default but not at max_displacement=10.
+        positions = {1: [(150.0, 150.0), (160.0, 160.0)]}
+        assert _classify_spurious_by_roi(positions, self._ROI, max_displacement=50) == {1: 0}
+        assert _classify_spurious_by_roi(positions, self._ROI, max_displacement=10) == {}
 
     def test_empty_positions_not_spurious(self) -> None:
         positions = {1: []}
@@ -147,15 +162,15 @@ class TestClassifySPuriousByRoi:
             [500.0, 500.0, 700.0, 700.0],  # roi 1
         ])
         positions = {
-            1: [(150.0, 150.0), (200.0, 200.0)],   # inside roi 0
-            2: [(550.0, 550.0), (600.0, 600.0)],   # inside roi 1
-            3: [(150.0, 150.0), (600.0, 600.0)],   # spans both → not spurious
+            1: [(150.0, 150.0), (155.0, 155.0)],   # starts in roi 0, low displacement
+            2: [(550.0, 550.0), (555.0, 555.0)],   # starts in roi 1, low displacement
+            3: [(150.0, 150.0), (600.0, 600.0)],   # large displacement → not spurious
         }
         result = _classify_spurious_by_roi(positions, rois)
         assert result == {1: 0, 2: 1}
         assert 3 not in result
 
-    def test_single_position_contained(self) -> None:
+    def test_single_position_inside_is_spurious(self) -> None:
         positions = {1: [(200.0, 200.0)]}
         result = _classify_spurious_by_roi(positions, self._ROI)
         assert result == {1: 0}

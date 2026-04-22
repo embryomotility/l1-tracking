@@ -29,6 +29,8 @@ Options
                         candidate tracks (default 50).
     --fov-boundary      Pixel distance from image edge for FOV detection
                         (default 50).
+    --max-displacement  Max px a track may travel from its start and still be
+                        considered a spurious hatching artefact (default 50).
     --dry-run           Print assignments without writing output files.
 """
 
@@ -237,13 +239,21 @@ def _classify_fov(
 def _classify_spurious_by_roi(
     track_positions: dict[int, list[tuple[float, float]]],
     embryo_rois: np.ndarray,
+    max_displacement: float = 50.0,
 ) -> dict[int, int]:
-    """Classify tracks as spurious if all positions lie within a single embryo ROI.
+    """Classify tracks as spurious using ROI origin and net displacement.
 
-    A larval track that never leaves the bounding box of an unhatched embryo is
-    an artefact of the hatching process, not a true larval trajectory.  Such
-    tracks are identified by checking whether *every* (cx, cy) position of the
-    track falls inside at least one embryo ROI box.
+    A track is spurious with respect to an embryo ROI if two conditions hold:
+
+    1. Its *first* position falls inside the ROI bounding box — the ROI anchors
+       which embryo the track belongs to.
+    2. Its maximum displacement from that first position never exceeds
+       *max_displacement* — confirming the track never truly left the embryo
+       area regardless of whether individual centroids stray outside the box.
+
+    This avoids the fragility of requiring every centroid to lie inside a fixed
+    bounding box, which fails when detector centroids jitter marginally outside
+    the stored ROI boundary.
 
     Parameters
     ----------
@@ -251,6 +261,9 @@ def _classify_spurious_by_roi(
         Maps track_id → ordered list of (cx, cy) positions.
     embryo_rois : np.ndarray
         Shape (N, 4), each row ``[x1, y1, x2, y2]`` in full-image pixel coords.
+    max_displacement : float
+        Maximum distance (px) a track may travel from its first position and
+        still be considered spurious (default 50).
 
     Returns
     -------
@@ -263,9 +276,16 @@ def _classify_spurious_by_roi(
     for tid, positions in track_positions.items():
         if not positions:
             continue
+        first_cx, first_cy = positions[0]
+        max_disp = max(
+            ((cx - first_cx) ** 2 + (cy - first_cy) ** 2) ** 0.5
+            for cx, cy in positions
+        )
+        if max_disp > max_displacement:
+            continue
         for roi_idx, roi in enumerate(embryo_rois):
             x1, y1, x2, y2 = float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])
-            if all(x1 <= cx <= x2 and y1 <= cy <= y2 for cx, cy in positions):
+            if x1 <= first_cx <= x2 and y1 <= first_cy <= y2:
                 result[tid] = roi_idx
                 break
     return result
@@ -342,6 +362,68 @@ def _match_embryos_to_tracks(
                 embryo_to_track[emb['roi_id']] = t.track_id
                 available.discard(t.track_id)
                 break
+
+    return embryo_to_track
+
+
+def _match_by_roi_origin(
+    embryos: list[dict],
+    tracks: dict[int, TrackInfo],
+    embryo_to_track: dict[int, int],
+    spurious_ids: set[int],
+    embryo_rois: np.ndarray,
+) -> dict[int, int]:
+    """Second-pass: assign unmatched embryos to non-spurious tracks that originate inside their ROI.
+
+    For embryos still without a primary track after centroid/hatch-window matching,
+    any available non-spurious track whose first position falls within the embryo's
+    bounding box is a candidate.  The nearest candidate (by distance to embryo
+    centroid) is selected.  Matching remains greedy and each track is assigned at
+    most once across both passes.
+
+    Parameters
+    ----------
+    embryos : list[dict]
+        Records from hatch_frames.json.
+    tracks : dict[int, TrackInfo]
+        All track endpoint summaries.
+    embryo_to_track : dict[int, int]
+        Existing embryo roi_id → track_id assignments (from first-pass); updated
+        in-place with newly resolved matches.
+    spurious_ids : set[int]
+        Track IDs pre-classified as spurious (excluded from matching).
+    embryo_rois : np.ndarray
+        Shape (N, 4), each row ``[x1, y1, x2, y2]``.  Row index matches roi_id.
+
+    Returns
+    -------
+    dict[int, int]
+        The updated *embryo_to_track* mapping (same object, returned for convenience).
+    """
+    already_assigned: set[int] = set(embryo_to_track.values())
+    available: set[int] = set(tracks.keys()) - spurious_ids - already_assigned
+
+    for emb in embryos:
+        roi_id = emb['roi_id']
+        if roi_id in embryo_to_track:
+            continue
+        if roi_id >= len(embryo_rois):
+            continue
+
+        x1, y1, x2, y2 = (float(v) for v in embryo_rois[roi_id])
+        ecx, ecy = float(emb['cx']), float(emb['cy'])
+
+        candidates = [
+            tracks[tid] for tid in available
+            if x1 <= tracks[tid].first_cx <= x2 and y1 <= tracks[tid].first_cy <= y2
+        ]
+        if not candidates:
+            continue
+
+        candidates.sort(key=lambda t: _dist(ecx, ecy, t.first_cx, t.first_cy))
+        best = candidates[0]
+        embryo_to_track[roi_id] = best.track_id
+        available.discard(best.track_id)
 
     return embryo_to_track
 
@@ -631,6 +713,10 @@ def main() -> None:
         help='Pixel distance from image edge for FOV detection (default: 50)',
     )
     parser.add_argument(
+        '--max-displacement', type=float, default=50.0,
+        help='Max px a track may travel from its start to be classified spurious (default: 50)',
+    )
+    parser.add_argument(
         '--dry-run', action='store_true',
         help='Print assignments without writing output files',
     )
@@ -675,7 +761,7 @@ def main() -> None:
     embryo_rois_path = path_embryo_rois_fixed(data_dir)
     if embryo_rois_path.exists():
         embryo_rois = np.load(embryo_rois_path)
-        track_to_roi = _classify_spurious_by_roi(track_positions, embryo_rois)
+        track_to_roi = _classify_spurious_by_roi(track_positions, embryo_rois, args.max_displacement)
         print(f"  {len(track_to_roi)} spurious tracks (contained within embryo ROIs)")
     else:
         print("  rois_fixed.npy not found; skipping ROI-containment spurious detection",
@@ -693,7 +779,15 @@ def main() -> None:
             match_radius = args.match_radius,
             hatch_window = args.hatch_window,
         )
-        print(f"  {len(embryo_to_track)} embryo→track matches")
+        print(f"  {len(embryo_to_track)} embryo→track matches (centroid/hatch-window pass)")
+
+        # Second pass: unmatched embryos whose ROI contains a track origin.
+        if embryo_rois_path.exists():
+            _match_by_roi_origin(
+                embryos, tracks, embryo_to_track, spurious_ids, embryo_rois,
+            )
+            print(f"  {len(embryo_to_track)} embryo→track matches (after ROI-origin pass)")
+
         for roi_id, tid in sorted(embryo_to_track.items()):
             print(f"    embryo {roi_id} → track {tid}")
 
