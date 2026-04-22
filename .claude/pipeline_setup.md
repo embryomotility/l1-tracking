@@ -152,11 +152,28 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
       ```
 8. Run tracker
     - `scripts/run_l1_tracking.py` — Kalman + Hungarian multi-target tracker; outputs `trajectories.csv`, `skeletons.csv`, `metrics.csv`, `occlusions.csv`
-9. Manually link broken tracklets.
-    - `viewer/link_tracklets.py` — OpenCV viewer; click to select a track (white ring), press `l` for link mode, click a second track to link them. `[`/`]` jump to first/last frame of selected track. `s` saves corrections to `processing/tracklet_links.json`. Auto-saves on quit.
+9. Manually link broken tracklets and correct track-identity swaps.
+    - `viewer/link_tracklets.py` — OpenCV viewer with two correction modes:
+        - **Link mode** (`l`): click a track (white ring), then click a second track to link them as a continuation. `[`/`]` jump to first/last frame of selected track.
+        - **Swap mode** (`x`): navigate to the frame where two worms crossed and swapped identities, then click both tracks. Orange rings mark swap events. Side panel lists both links and swaps.
+        - `u` undoes the last link (in link mode) or last swap (in swap mode). `s` saves both. Auto-saves on quit.
     - Corrections are stored only in `*_linked.csv` working copies; original tracker outputs (`trajectories.csv`, `skeletons.csv`, `metrics.csv`) are never modified.
     - After reviewing all tracklets, apply corrections:
       ```
       python scripts/apply_tracklet_links.py -d <dataset_root> [--dry-run]
       ```
-      Resolves transitive chains (A→B→C all become A), rewrites `trajectories_linked.csv`, `skeletons_linked.csv`, `metrics_linked.csv`, and appends ground-truth link pairs to `$EMOTILITY_ROOT/training/l1/mlp_tracker/link_pairs.csv` for MLP tracker training.
+      Loads `tracklet_swaps.json` (applied first, frame-conditional exchange) and `tracklet_links.json` (union-find chain merge). Rewrites `trajectories_linked.csv`, `skeletons_linked.csv`, `metrics_linked.csv`, and appends ground-truth link pairs to `$EMOTILITY_ROOT/training/l1/mlp_tracker/link_pairs.csv`.
+10. Aggregate embryo detections and larval tracks into a coherent worm index.
+    - `scripts/aggregate_embryo_tracks.py` — links each embryo to its primary larval track, identifies spurious short tracks produced during hatching, and flags FOV exits/re-entries:
+      ```
+      python scripts/aggregate_embryo_tracks.py -d <dataset_root> [--dry-run]
+          [--match-radius 80] [--hatch-window 50]
+          [--min-track-frames 10] [--fov-boundary 50]
+      ```
+    - Reads: `processing/embryo/hatch_frames.json`, `trajectories_linked.csv`, `metrics_linked.csv`.
+    - Writes:
+        - `processing/worm_index.csv` — one row per worm: `worm_id, embryo_id, hatch_frame, embryo_cx, embryo_cy, primary_track_id, first_larval_frame, last_larval_frame, left_fov, fov_return, pre_existing, n_spurious_tracks`
+        - `processing/worm_tracks.csv` — per-frame trajectory keyed by `worm_id` (spurious tracks excluded): `worm_id, frame_idx, timestamp, cx, cy, speed, occluded`
+    - Matching logic: for each embryo with a known hatch frame, candidate tracks are those whose first appearance falls within `--hatch-window` frames. Short tracks (`< --min-track-frames`) near the embryo are labelled spurious. The nearest non-spurious candidate within `--match-radius` is assigned as the primary track. Matching is greedy in hatch-frame order.
+    - FOV exits (`left_fov=1`): track's last position within `--fov-boundary` px of image edge. FOV returns (`fov_return=1`): non-frame-0 track whose first position is near the edge. Re-entry tracks are not auto-linked to the original worm; use `link_tracklets.py` + `apply_tracklet_links.py` before re-running aggregation if re-linking is desired.
+    - Unmatched tracks (no embryo match) receive `embryo_id=-1`. Pre-existing larvae at frame 0 are flagged `pre_existing=1`.
