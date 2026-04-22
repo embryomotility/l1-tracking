@@ -152,6 +152,11 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
       ```
 8. Run tracker
     - `scripts/run_l1_tracking.py` — Kalman + Hungarian multi-target tracker; outputs `trajectories.csv`, `skeletons.csv`, `metrics.csv`, `occlusions.csv`
-9. Manually correction linked detections. 
-    - Errors piped to EMOTILITY_ROOT/training/l1/mlp_tracker
-    - `viewer/tracks.py` — OpenCV viewer for QC of tracker output
+9. Manually link broken tracklets.
+    - `viewer/link_tracklets.py` — OpenCV viewer; click to select a track (white ring), press `l` for link mode, click a second track to link them. `[`/`]` jump to first/last frame of selected track. `s` saves corrections to `processing/tracklet_links.json`. Auto-saves on quit.
+    - Corrections are stored only in `*_linked.csv` working copies; original tracker outputs (`trajectories.csv`, `skeletons.csv`, `metrics.csv`) are never modified.
+    - After reviewing all tracklets, apply corrections:
+      ```
+      python scripts/apply_tracklet_links.py -d <dataset_root> [--dry-run]
+      ```
+      Resolves transitive chains (A→B→C all become A), rewrites `trajectories_linked.csv`, `skeletons_linked.csv`, `metrics_linked.csv`, and appends ground-truth link pairs to `$EMOTILITY_ROOT/training/l1/mlp_tracker/link_pairs.csv` for MLP tracker training.
