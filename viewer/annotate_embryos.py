@@ -71,6 +71,8 @@ from pipemanager.imgstruct import NDTiffGrid
 KEY_QUIT         = ord("q")
 KEY_PREV_FRAME   = ord("j")
 KEY_NEXT_FRAME   = ord("k")
+KEY_PREV_100     = ord("J")
+KEY_NEXT_100     = ord("K")
 KEY_TOGGLE_MASKS = ord("t")
 KEY_TOGGLE_ROIS  = ord("r")
 KEY_DELETE_MODE  = ord("d")
@@ -80,7 +82,7 @@ KEY_SAVE         = ord("s")
 DRAG_THRESHOLD = 8   # display px; below this a drag is treated as a click
 
 KEYMAP_LABEL = (
-    "j/k: prev/next  r: rois  t: masks  d: delete  h: hatch mode  s: save  q: quit"
+    "j/k: prev/next  J/K: -/+100  r: rois  t: masks  d: delete  h: hatch mode  s: save  q: quit"
 )
 
 # Cyan colour for unhatched ROI rectangles (BGR).
@@ -938,6 +940,12 @@ def main() -> None:
             state.current_frame = reader.get_frame(frame_idx)
         elif key == KEY_PREV_FRAME:
             frame_idx = max(frame_idx - 1, 0)
+            state.current_frame = reader.get_frame(frame_idx)
+        elif key == KEY_NEXT_100:
+            frame_idx = min(frame_idx + 100, n_frames - 1)
+            state.current_frame = reader.get_frame(frame_idx)
+        elif key == KEY_PREV_100:
+            frame_idx = max(frame_idx - 100, 0)
             state.current_frame = reader.get_frame(frame_idx)
         elif key == KEY_DELETE_MODE:
             state.delete_mode = not state.delete_mode

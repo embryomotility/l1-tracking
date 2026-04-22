@@ -72,6 +72,8 @@ from viewer.tracks import (
 KEY_QUIT          = ord("q")
 KEY_PREV_FRAME    = ord("j")
 KEY_NEXT_FRAME    = ord("k")
+KEY_PREV_100      = ord("J")
+KEY_NEXT_100      = ord("K")
 KEY_TRACK_START   = ord("[")
 KEY_TRACK_END     = ord("]")
 KEY_TOGGLE_ROIS   = ord("r")
@@ -83,7 +85,7 @@ KEY_UNDO          = ord("u")
 KEY_SAVE          = ord("s")
 
 KEYMAP_LABEL = (
-    "j/k: prev/next  [/]: track start/end  r: ROIs  t: tracks  "
+    "j/k: prev/next  J/K: -/+100  [/]: track start/end  r: ROIs  t: tracks  "
     "l: link  x: swap  c: clear sel  u: undo  s: save  q: quit"
 )
 
@@ -802,6 +804,14 @@ def main() -> None:
 
         elif key == KEY_PREV_FRAME:
             frame_idx = max(frame_idx - 1, 0)
+            boxes, masks, labels = _load_detections(frame_idx, data_dir)
+
+        elif key == KEY_NEXT_100:
+            frame_idx = min(frame_idx + 100, n_frames - 1)
+            boxes, masks, labels = _load_detections(frame_idx, data_dir)
+
+        elif key == KEY_PREV_100:
+            frame_idx = max(frame_idx - 100, 0)
             boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
         elif key == KEY_TRACK_START:
