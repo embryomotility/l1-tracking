@@ -32,10 +32,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tracking.aux import (
+    path_bf_pointer,
     path_worm_index,
     path_worm_tracks,
     path_validation_worm_tracks,
 )
+from pipemanager.imgstruct import NDTiffGrid
 
 # Frames are acquired every 5 seconds.
 _FRAME_INTERVAL_S = 5.0
@@ -162,6 +164,9 @@ def validate_worm_tracks(data_dir: str) -> None:
     index_rows = _load_worm_index(data_dir)
     tracks = _load_worm_tracks(data_dir)
 
+    grid = NDTiffGrid(path_bf_pointer(data_dir))
+    img_h, img_w = grid.array_shape()
+
     # Keep only embryo-associated and pre-existing worms.
     plot_rows = [
         r for r in index_rows
@@ -177,8 +182,11 @@ def validate_worm_tracks(data_dir: str) -> None:
     ncols = math.ceil(math.sqrt(n))
     nrows = math.ceil(n / ncols)
 
-    fig_w = max(4 * ncols, 6)
-    fig_h = max(4 * nrows, 4)
+    aspect = img_w / img_h
+    panel_h = 3.0
+    panel_w = panel_h * aspect
+    fig_w = panel_w * ncols + 1.5  # extra for colorbar
+    fig_h = panel_h * nrows + 0.5
     fig, axes = plt.subplots(nrows, ncols, figsize=(fig_w, fig_h))
     axes_flat = np.array(axes).flatten() if n > 1 else [axes]
 
@@ -213,27 +221,27 @@ def validate_worm_tracks(data_dir: str) -> None:
             ax.plot(ecx, ecy, '*', color='cyan', markersize=8,
                     markeredgecolor='black', markeredgewidth=0.5, zorder=6)
 
+        ax.set_xlim(0, img_w)
+        ax.set_ylim(img_h, 0)  # origin top-left, y increases downward
         ax.set_title(title, fontsize=8)
         ax.set_aspect('equal', adjustable='box')
-        ax.tick_params(labelsize=6)
-        ax.set_xlabel('cx (px)', fontsize=6)
-        ax.set_ylabel('cy (px)', fontsize=6)
-        ax.invert_yaxis()
+        ax.set_xticks([])
+        ax.set_yticks([])
 
     # Hide unused axes.
     for ax in axes_flat[len(plot_rows):]:
         ax.set_visible(False)
 
-    # Shared colorbar indicating relative track time.
+    fig.suptitle('Worm trajectories (brighter = later)', fontsize=10)
+    fig.tight_layout(rect=[0, 0, 0.92, 1.0])
+
+    # Shared colorbar in the reserved right margin.
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=0, vmax=1))
     sm.set_array([])
-    cbar = fig.colorbar(sm, ax=axes_flat[:len(plot_rows)].tolist(),
-                        orientation='vertical', fraction=0.02, pad=0.02)
+    cbar_ax = fig.add_axes([0.93, 0.15, 0.02, 0.7])
+    cbar = fig.colorbar(sm, cax=cbar_ax)
     cbar.set_label('Relative time (0=start, 1=end)', fontsize=8)
     cbar.ax.tick_params(labelsize=7)
-
-    fig.suptitle('Worm trajectories (brighter = later)', fontsize=10, y=1.01)
-    fig.tight_layout()
 
     out_path = path_validation_worm_tracks(data_dir)
     fig.savefig(out_path, bbox_inches='tight')
