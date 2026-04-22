@@ -202,6 +202,13 @@ def path_tracklet_links(dataset_dir: Path) -> Path:
     return fout
 
 
+def path_tracklet_swaps(dataset_dir: Path) -> Path:
+    """Return the path to the manual track-swap corrections JSON."""
+    fout = Path(dataset_dir) / 'processing' / 'tracklet_swaps.json'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
 def path_skeletons_csv(dataset_dir: Path) -> Path:
     """Return the path to the per-frame skeleton-points CSV."""
     fout = Path(dataset_dir) / 'processing' / 'skeletons.csv'

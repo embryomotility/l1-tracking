@@ -43,7 +43,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tracking import path_larval_rois, path_larval_masks, path_larval_labels, path_bf_pointer
-from tracking.aux import path_trajectories_linked, path_tracklet_links
+from tracking.aux import path_trajectories_linked, path_tracklet_links, path_tracklet_swaps
 from tracking.detection import decode_masks, tighten_boxes
 from pipemanager.imgstruct import NDTiffGrid
 
@@ -69,21 +69,22 @@ from viewer.tracks import (
 # ---------------------------------------------------------------------------
 # Keybindings
 # ---------------------------------------------------------------------------
-KEY_QUIT         = ord("q")
-KEY_PREV_FRAME   = ord("j")
-KEY_NEXT_FRAME   = ord("k")
-KEY_TRACK_START  = ord("[")
-KEY_TRACK_END    = ord("]")
-KEY_TOGGLE_ROIS  = ord("r")
+KEY_QUIT          = ord("q")
+KEY_PREV_FRAME    = ord("j")
+KEY_NEXT_FRAME    = ord("k")
+KEY_TRACK_START   = ord("[")
+KEY_TRACK_END     = ord("]")
+KEY_TOGGLE_ROIS   = ord("r")
 KEY_TOGGLE_TRACKS = ord("t")
-KEY_LINK_MODE    = ord("l")
-KEY_CLEAR_SEL    = ord("c")
-KEY_UNDO         = ord("u")
-KEY_SAVE         = ord("s")
+KEY_LINK_MODE     = ord("l")
+KEY_SWAP_MODE     = ord("x")
+KEY_CLEAR_SEL     = ord("c")
+KEY_UNDO          = ord("u")
+KEY_SAVE          = ord("s")
 
 KEYMAP_LABEL = (
     "j/k: prev/next  [/]: track start/end  r: ROIs  t: tracks  "
-    "l: link mode  c: clear sel  u: undo  s: save  q: quit"
+    "l: link  x: swap  c: clear sel  u: undo  s: save  q: quit"
 )
 
 # Pixel radius within which a click is snapped to the nearest track centroid.
@@ -96,6 +97,8 @@ _SIDE_PANEL_W = 220
 _COLOR_SELECTED   = (255, 255, 255)   # white ring for selected track
 _COLOR_LINK_LINE  = (255, 220, 0)     # cyan-yellow dashed line between linked endpoints
 _COLOR_LINK_MODE  = (0, 200, 255)     # info-panel highlight when link mode is active
+_COLOR_SWAP_MODE  = (0, 140, 255)     # orange — info-panel highlight when swap mode is active
+_COLOR_SWAP_RING  = (0, 140, 255)     # orange ring around tracks at their swap frame
 
 
 # ---------------------------------------------------------------------------
@@ -107,8 +110,10 @@ class LinkState:
     """Mutable viewer state shared between the main loop and mouse callback."""
     selected_id: Optional[int] = None
     links: list = field(default_factory=list)   # list of (from_id, to_id)
+    swaps: list = field(default_factory=list)   # list of (frame_idx, track_a, track_b)
     dirty: bool = False
     link_mode: bool = False
+    swap_mode: bool = False
     needs_redraw: bool = False
 
 
@@ -213,6 +218,42 @@ def _save_links(data_dir: str, links: list[tuple[int, int]]) -> None:
         json.dump(payload, fh, indent=2)
 
 
+def _load_swaps(data_dir: str) -> list[tuple[int, int, int]]:
+    """Load existing tracklet_swaps.json if present.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+
+    Returns
+    -------
+    list of (frame_idx, track_a, track_b)
+    """
+    p = path_tracklet_swaps(data_dir)
+    if not p.exists():
+        return []
+    with open(p) as fh:
+        payload = json.load(fh)
+    return [(d['frame_idx'], d['track_a'], d['track_b']) for d in payload.get('swaps', [])]
+
+
+def _save_swaps(data_dir: str, swaps: list[tuple[int, int, int]]) -> None:
+    """Write swaps to processing/tracklet_swaps.json.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+    swaps : list of (frame_idx, track_a, track_b)
+        Confirmed track-swap events.
+    """
+    p = path_tracklet_swaps(data_dir)
+    payload = {'swaps': [{'frame_idx': f, 'track_a': a, 'track_b': b} for f, a, b in swaps]}
+    with open(p, 'w') as fh:
+        json.dump(payload, fh, indent=2)
+
+
 # ---------------------------------------------------------------------------
 # Mouse callback
 # ---------------------------------------------------------------------------
@@ -274,8 +315,12 @@ def _make_mouse_cb(
             state.links.append((state.selected_id, best_tid))
             state.dirty = True
             state.selected_id = None
+        elif state.swap_mode and best_tid != state.selected_id:
+            state.swaps.append((frame_idx, state.selected_id, best_tid))
+            state.dirty = True
+            state.selected_id = None
         else:
-            # Change selection (link mode off, or clicked same track).
+            # Change selection (no active mode, or clicked same track).
             state.selected_id = best_tid
 
         state.needs_redraw = True
@@ -323,6 +368,13 @@ def _draw_tracks_with_links(
     out = bgr.copy()
     current = by_frame.get(frame_idx, [])
 
+    # Track IDs involved in a swap at exactly this frame (for orange ring).
+    swap_ids_here: set[int] = set()
+    for f, ta, tb in state.swaps:
+        if f == frame_idx:
+            swap_ids_here.add(ta)
+            swap_ids_here.add(tb)
+
     for tid, cx, cy, occluded in current:
         color = _TRACK_COLORS[tid % len(_TRACK_COLORS)]
 
@@ -345,6 +397,10 @@ def _draw_tracks_with_links(
         # Highlight selected track with a white ring.
         if tid == state.selected_id:
             cv2.circle(out, (cx_d, cy_d), 10, _COLOR_SELECTED, 2, lineType=cv2.LINE_AA)
+
+        # Orange ring for tracks involved in a swap at this frame.
+        if tid in swap_ids_here:
+            cv2.circle(out, (cx_d, cy_d), 14, _COLOR_SWAP_RING, 2, lineType=cv2.LINE_AA)
 
     # Draw a dashed line from the last position of A to the first position of B
     # for each confirmed link.
@@ -447,10 +503,18 @@ def _make_info_panel(
         trk_tag += f" ({n_tracks})"
     line2 = f"{roi_tag}  |  {trk_tag}"
 
-    mode_str = "LINK" if state.link_mode else "NAV"
-    sel_str  = str(state.selected_id) if state.selected_id is not None else "none"
-    mode_color = _COLOR_LINK_MODE if state.link_mode else COLOR_TEXT
-    line3 = f"Links: {len(state.links)}  |  Selected: {sel_str}  |  Mode: {mode_str}"
+    if state.swap_mode:
+        mode_str   = "SWAP"
+        mode_color = _COLOR_SWAP_MODE
+    elif state.link_mode:
+        mode_str   = "LINK"
+        mode_color = _COLOR_LINK_MODE
+    else:
+        mode_str   = "NAV"
+        mode_color = COLOR_TEXT
+    sel_str = str(state.selected_id) if state.selected_id is not None else "none"
+    line3 = (f"Links: {len(state.links)}  |  Swaps: {len(state.swaps)}  |  "
+             f"Selected: {sel_str}  |  Mode: {mode_str}")
 
     cv2.putText(panel, line1, (8, 14), FONT, FONT_SCALE, COLOR_TEXT,
                 FONT_THICKNESS, cv2.LINE_AA)
@@ -464,8 +528,9 @@ def _make_info_panel(
 def _make_side_panel(
     height: int,
     links: list[tuple[int, int]],
+    swaps: list[tuple[int, int, int]],
 ) -> np.ndarray:
-    """Build a right-side panel listing confirmed links.
+    """Build a right-side panel listing confirmed links and swaps.
 
     Parameters
     ----------
@@ -473,6 +538,8 @@ def _make_side_panel(
         Panel height (should match the image region height).
     links : list of (from_id, to_id)
         Confirmed tracklet links.
+    swaps : list of (frame_idx, track_a, track_b)
+        Confirmed track-swap events.
 
     Returns
     -------
@@ -480,12 +547,14 @@ def _make_side_panel(
         BGR side panel.
     """
     panel = np.full((height, _SIDE_PANEL_W, 3), (25, 25, 25), dtype=np.uint8)
+
+    # --- Links section ---
     cv2.putText(panel, "Links", (8, 18), FONT, FONT_SCALE, COLOR_TEXT,
                 FONT_THICKNESS, cv2.LINE_AA)
     cv2.line(panel, (4, 22), (_SIDE_PANEL_W - 4, 22), (80, 80, 80), 1)
 
-    for i, (a, b) in enumerate(links):
-        y = 40 + i * 18
+    y = 40
+    for a, b in links:
         if y + 10 > height:
             cv2.putText(panel, "...", (8, y), FONT, FONT_SCALE,
                         COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
@@ -498,6 +567,33 @@ def _make_side_panel(
                     COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
         cv2.putText(panel, f"{b}", (68, y), FONT, FONT_SCALE,
                     color_b, FONT_THICKNESS, cv2.LINE_AA)
+        y += 18
+
+    # --- Swaps section ---
+    y += 6  # small gap between sections
+    if y + 20 < height:
+        cv2.putText(panel, "Swaps", (8, y), FONT, FONT_SCALE, _COLOR_SWAP_MODE,
+                    FONT_THICKNESS, cv2.LINE_AA)
+        y += 6
+        cv2.line(panel, (4, y), (_SIDE_PANEL_W - 4, y), (80, 80, 80), 1)
+        y += 14
+
+    for f, a, b in swaps:
+        if y + 10 > height:
+            cv2.putText(panel, "...", (8, y), FONT, FONT_SCALE,
+                        COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
+            break
+        color_a = _TRACK_COLORS[a % len(_TRACK_COLORS)]
+        color_b = _TRACK_COLORS[b % len(_TRACK_COLORS)]
+        cv2.putText(panel, f"F:{f}", (8, y), FONT, FONT_SCALE,
+                    COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
+        cv2.putText(panel, f"{a}", (70, y), FONT, FONT_SCALE,
+                    color_a, FONT_THICKNESS, cv2.LINE_AA)
+        cv2.putText(panel, "<->", (96, y), FONT, FONT_SCALE,
+                    COLOR_TEXT, FONT_THICKNESS, cv2.LINE_AA)
+        cv2.putText(panel, f"{b}", (138, y), FONT, FONT_SCALE,
+                    color_b, FONT_THICKNESS, cv2.LINE_AA)
+        y += 18
 
     return panel
 
@@ -591,7 +687,7 @@ def _render(
                                     frame_idx, n_frames, img_shape,
                                     show_rois, n_dets, show_tracks, n_tracks, state)
     keymap_panel = _make_keymap_panel(disp_w + _SIDE_PANEL_W)
-    side_panel   = _make_side_panel(img_panel.shape[0], state.links)
+    side_panel   = _make_side_panel(img_panel.shape[0], state.links, state.swaps)
 
     body = np.concatenate([img_panel, side_panel], axis=1)
     return np.concatenate([info_panel, body, keymap_panel], axis=0)
@@ -647,11 +743,14 @@ def main() -> None:
 
     track_bounds = _build_track_bounds(by_track)
 
-    print("  Loading existing links ...")
+    print("  Loading existing links and swaps ...")
     existing_links = _load_links(data_dir)
-    state = LinkState(links=existing_links)
+    existing_swaps = _load_swaps(data_dir)
+    state = LinkState(links=existing_links, swaps=existing_swaps)
     if existing_links:
         print(f"  Loaded {len(existing_links)} existing links")
+    if existing_swaps:
+        print(f"  Loaded {len(existing_swaps)} existing swaps")
 
     frame_idx               = 0
     show_rois               = True
@@ -681,13 +780,15 @@ def main() -> None:
         if key in (KEY_QUIT, 27):
             if state.dirty:
                 _save_links(data_dir, state.links)
-                print(f"Auto-saved {len(state.links)} links to tracklet_links.json")
+                _save_swaps(data_dir, state.swaps)
+                print(f"Auto-saved {len(state.links)} links and {len(state.swaps)} swaps")
             break
 
         elif key == KEY_SAVE:
             _save_links(data_dir, state.links)
+            _save_swaps(data_dir, state.swaps)
             state.dirty = False
-            print(f"Saved {len(state.links)} links to tracklet_links.json")
+            print(f"Saved {len(state.links)} links and {len(state.swaps)} swaps")
 
         elif key == KEY_TOGGLE_ROIS:
             show_rois = not show_rois
@@ -715,14 +816,25 @@ def main() -> None:
 
         elif key == KEY_LINK_MODE:
             state.link_mode = not state.link_mode
+            state.swap_mode = False
+            state.selected_id = None
+
+        elif key == KEY_SWAP_MODE:
+            state.swap_mode = not state.swap_mode
+            state.link_mode = False
             state.selected_id = None
 
         elif key == KEY_CLEAR_SEL:
             state.selected_id = None
             state.link_mode = False
+            state.swap_mode = False
 
         elif key == KEY_UNDO:
-            if state.links:
+            if state.swap_mode and state.swaps:
+                removed = state.swaps.pop()
+                state.dirty = True
+                print(f"Undid swap {removed[1]} <-> {removed[2]} at frame {removed[0]}")
+            elif state.links:
                 removed = state.links.pop()
                 state.dirty = True
                 print(f"Undid link {removed[0]} -> {removed[1]}")

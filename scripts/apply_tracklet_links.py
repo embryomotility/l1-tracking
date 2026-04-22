@@ -46,6 +46,7 @@ from tracking.aux import (
     path_skeletons_linked,
     path_metrics_linked,
     path_tracklet_links,
+    path_tracklet_swaps,
 )
 
 # MLP training CSV columns
@@ -139,6 +140,42 @@ def _resolve_links(links: list[tuple[int, int]]) -> dict[int, int]:
 
 
 # ---------------------------------------------------------------------------
+# Swap application
+# ---------------------------------------------------------------------------
+
+def _apply_swaps_to_rows(
+    rows: list[dict],
+    swaps: list[tuple[int, int, int]],
+) -> None:
+    """Apply track-swap corrections to trajectory/skeleton rows in-place.
+
+    Swaps are applied in chronological order. For swap (frame_F, A, B): every
+    row with frame_idx >= frame_F has track IDs A and B exchanged.  Multiple
+    swaps compose: the output identity of one swap is the input for the next.
+
+    Parameters
+    ----------
+    rows : list[dict]
+        Trajectory or skeleton rows (modified in-place).
+    swaps : list of (frame_idx, track_a, track_b)
+        Swap events; need not be pre-sorted.
+    """
+    if not swaps:
+        return
+    swaps_sorted = sorted(swaps, key=lambda s: s[0])
+    for row in rows:
+        fidx = int(row['frame_idx'])
+        tid = int(row['track_id'])
+        for swap_frame, ta, tb in swaps_sorted:
+            if fidx >= swap_frame:
+                if tid == ta:
+                    tid = tb
+                elif tid == tb:
+                    tid = ta
+        row['track_id'] = str(tid)
+
+
+# ---------------------------------------------------------------------------
 # Core apply logic
 # ---------------------------------------------------------------------------
 
@@ -147,6 +184,7 @@ def _apply_to_trajectories(
     out_path: Path,
     id_map: dict[int, int],
     dry_run: bool,
+    swaps: list[tuple[int, int, int]] | None = None,
 ) -> dict[int, list[dict]]:
     """Rewrite trajectories_linked.csv with updated track IDs.
 
@@ -160,6 +198,8 @@ def _apply_to_trajectories(
         track_id remapping; absent keys are unchanged.
     dry_run : bool
         If True, parse and return rows without writing.
+    swaps : list of (frame_idx, track_a, track_b) or None
+        Track-swap events to apply before the id_map rename.
 
     Returns
     -------
@@ -168,6 +208,9 @@ def _apply_to_trajectories(
     """
     with open(in_path, newline='') as fh:
         rows = list(csv.DictReader(fh))
+
+    if swaps:
+        _apply_swaps_to_rows(rows, swaps)
 
     for row in rows:
         old_id = int(row['track_id'])
@@ -193,6 +236,7 @@ def _apply_to_skeletons(
     out_path: Path,
     id_map: dict[int, int],
     dry_run: bool,
+    swaps: list[tuple[int, int, int]] | None = None,
 ) -> None:
     """Rewrite skeletons_linked.csv with updated track IDs.
 
@@ -206,9 +250,14 @@ def _apply_to_skeletons(
         track_id remapping.
     dry_run : bool
         If True, skip writing.
+    swaps : list of (frame_idx, track_a, track_b) or None
+        Track-swap events to apply before the id_map rename.
     """
     with open(in_path, newline='') as fh:
         rows = list(csv.DictReader(fh))
+
+    if swaps:
+        _apply_swaps_to_rows(rows, swaps)
 
     for row in rows:
         old_id = int(row['track_id'])
@@ -385,26 +434,37 @@ def main() -> None:
     data_dir = args.data_dir
     dry_run  = args.dry_run
 
+    # Load swaps
+    swaps_path = path_tracklet_swaps(data_dir)
+    swaps: list[tuple[int, int, int]] = []
+    if swaps_path.exists():
+        with open(swaps_path) as fh:
+            payload = json.load(fh)
+        swaps = [(d['frame_idx'], d['track_a'], d['track_b'])
+                 for d in payload.get('swaps', [])]
+        print(f"Loaded {len(swaps)} swaps from {swaps_path}")
+        for f, a, b in sorted(swaps):
+            print(f"  frame {f}: {a} <-> {b}")
+
     # Load links
     links_path = path_tracklet_links(data_dir)
-    if not links_path.exists():
-        print(f"No tracklet_links.json found at {links_path}; nothing to apply.")
+    links: list[tuple[int, int]] = []
+    if links_path.exists():
+        with open(links_path) as fh:
+            payload = json.load(fh)
+        links = [(d['from_id'], d['to_id']) for d in payload.get('links', [])]
+        print(f"Loaded {len(links)} links from {links_path}")
+
+    if not links and not swaps:
+        print("No links or swaps to apply.")
         return
 
-    with open(links_path) as fh:
-        payload = json.load(fh)
-    links = [(d['from_id'], d['to_id']) for d in payload.get('links', [])]
-    print(f"Loaded {len(links)} links from {links_path}")
-
-    if not links:
-        print("No links to apply.")
-        return
-
-    # Resolve transitive chains
-    id_map = _resolve_links(links)
-    print("Track ID remapping:")
-    for old, new in sorted(id_map.items()):
-        print(f"  {old} -> {new}")
+    # Resolve transitive link chains
+    id_map = _resolve_links(links) if links else {}
+    if id_map:
+        print("Track ID remapping from links:")
+        for old, new in sorted(id_map.items()):
+            print(f"  {old} -> {new}")
 
     if dry_run:
         print("[dry-run] No files modified.")
@@ -415,13 +475,14 @@ def main() -> None:
     if not traj_path.exists():
         print(f"trajectories_linked.csv not found at {traj_path}; run the tracker first.")
         return
-    by_track = _apply_to_trajectories(traj_path, traj_path, id_map, dry_run=False)
+    by_track = _apply_to_trajectories(traj_path, traj_path, id_map, dry_run=False,
+                                       swaps=swaps)
     print(f"Updated {traj_path}")
 
     # Apply to skeletons
     skel_path = path_skeletons_linked(data_dir)
     if skel_path.exists():
-        _apply_to_skeletons(skel_path, skel_path, id_map, dry_run=False)
+        _apply_to_skeletons(skel_path, skel_path, id_map, dry_run=False, swaps=swaps)
         print(f"Updated {skel_path}")
     else:
         print(f"Skipping skeletons (not found: {skel_path})")
@@ -431,8 +492,9 @@ def main() -> None:
     _recompute_metrics(by_track, met_path, dry_run=False)
     print(f"Updated {met_path}")
 
-    # MLP training pairs
-    _append_mlp_training_pairs(data_dir, links, id_map, by_track, dry_run=False)
+    # MLP training pairs (only for link events, not swaps)
+    if links:
+        _append_mlp_training_pairs(data_dir, links, id_map, by_track, dry_run=False)
 
 
 if __name__ == '__main__':
