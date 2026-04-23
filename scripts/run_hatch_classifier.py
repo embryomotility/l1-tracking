@@ -182,23 +182,30 @@ def _find_consecutive_ones(
     return -1
 
 
+# Per-worker NDTiffGrid cache — set by _worker_init, reused across all chunks
+# handled by the same process so Dataset.as_array() is only called once per worker.
+_WORKER_GRID: Optional[NDTiffGrid] = None
+
+
+def _worker_init(image_path: str, overlap: int, background: Optional[np.ndarray]) -> None:
+    """Pool initializer: open one NDTiffGrid per worker process and cache it globally."""
+    global _WORKER_GRID
+    _WORKER_GRID = NDTiffGrid(image_path, overlap=overlap, background=background)
+
+
 def _worker_load_chunk(
     frame_start: int,
     frame_end: int,
-    image_path: str,
-    overlap: int,
-    background: Optional[np.ndarray],
     centers: np.ndarray,
     roi_size: int,
 ) -> tuple[int, np.ndarray]:
-    """Worker: open an independent NDTiffGrid connection and load one frame range.
+    """Worker: load one frame range using the cached per-process NDTiffGrid.
 
-    Runs in a subprocess so each worker gets its own NFS connection, allowing
-    true parallel reads.  Returns ``(frame_start, crops)`` where *crops* has
-    shape ``(chunk_len, N_embryos, roi_size, roi_size)``.
+    Returns ``(frame_start, crops)`` where *crops* has shape
+    ``(chunk_len, N_embryos, roi_size, roi_size)``.
     """
-    grid = NDTiffGrid(image_path, overlap=overlap, background=background)
-    ov = overlap
+    grid = _WORKER_GRID
+    ov = grid.overlap
     half = roi_size // 2
     chunk_len = frame_end - frame_start
 
@@ -225,7 +232,7 @@ def _worker_load_chunk(
         bot = np.concatenate([raw[c_bl, sel, ov:], raw[c_br, sel, ov:, ov:]], axis=2)
         stitched[sel] = np.concatenate([top, bot], axis=1)
 
-    if grid._background is not None:
+    if grid._background is not None:  # type: ignore[union-attr]
         stitched = np.clip(
             stitched.astype(np.float32) - grid._background[np.newaxis], 0, None,
         ).astype(stitched.dtype)
@@ -287,23 +294,31 @@ def _preload_crops(
     crops_all = np.empty((n_frames, n_embryos, roi_size, roi_size), dtype=np.uint8)
     image_path = str(image_path)
 
+    # Chunk tuples contain only the per-task args; grid params go to the initializer.
     chunks = [
-        (s, min(s + chunk_size, n_frames), image_path, overlap, background, centers, roi_size)
+        (s, min(s + chunk_size, n_frames), centers, roi_size)
         for s in range(0, n_frames, chunk_size)
     ]
 
     with tqdm(total=n_frames, desc='Pre-loading crops') as pbar:
         if n_workers <= 1:
-            # Single-process path: no subprocess overhead, good for local data.
+            # Single-process path: initialise the grid once then loop.
+            _worker_init(image_path, overlap, background)
             for chunk_args in chunks:
                 frame_start, crops = _worker_load_chunk(*chunk_args)
                 chunk_len = crops.shape[0]
                 crops_all[frame_start: frame_start + chunk_len] = crops
                 pbar.update(chunk_len)
         else:
-            # Multi-process path: each worker opens an independent NFS connection.
+            # Multi-process path: initializer runs once per worker process so
+            # Dataset.as_array() is called 'n_workers' times, not once per chunk.
             ctx = mp.get_context('spawn')
-            with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
+            with ProcessPoolExecutor(
+                max_workers=n_workers,
+                mp_context=ctx,
+                initializer=_worker_init,
+                initargs=(image_path, overlap, background),
+            ) as pool:
                 futs = {pool.submit(_worker_load_chunk, *c): c for c in chunks}
                 for fut in as_completed(futs):
                     frame_start, crops = fut.result()
