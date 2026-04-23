@@ -36,8 +36,8 @@ Usage
 import sys
 import argparse
 import json
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from inspect import getmembers, isfunction
 from pathlib import Path
 from typing import Optional
@@ -182,6 +182,138 @@ def _find_consecutive_ones(
     return -1
 
 
+def _worker_load_chunk(
+    frame_start: int,
+    frame_end: int,
+    image_path: str,
+    overlap: int,
+    background: Optional[np.ndarray],
+    centers: np.ndarray,
+    roi_size: int,
+) -> tuple[int, np.ndarray]:
+    """Worker: open an independent NDTiffGrid connection and load one frame range.
+
+    Runs in a subprocess so each worker gets its own NFS connection, allowing
+    true parallel reads.  Returns ``(frame_start, crops)`` where *crops* has
+    shape ``(chunk_len, N_embryos, roi_size, roi_size)``.
+    """
+    grid = NDTiffGrid(image_path, overlap=overlap, background=background)
+    ov = overlap
+    half = roi_size // 2
+    chunk_len = frame_end - frame_start
+
+    A_slice = grid._A[:, frame_start:frame_end, :, :]
+    raw = (
+        A_slice.compute(scheduler='threads')
+        if hasattr(A_slice, 'compute')
+        else np.asarray(A_slice)
+    )
+    # raw: (4, chunk_len, tile_H, tile_W)
+
+    tile_H, tile_W = raw.shape[2], raw.shape[3]
+    stitched = np.empty((chunk_len, tile_H * 2 - ov, tile_W * 2 - ov), dtype=raw.dtype)
+
+    frame_idx = np.arange(frame_start, frame_end)
+    for is_odd, (c_tl, c_tr, c_bl, c_br) in [
+        (False, (0, 3, 1, 2)),
+        (True,  (3, 0, 2, 1)),
+    ]:
+        sel = np.where((frame_idx % 2) == int(is_odd))[0]
+        if sel.size == 0:
+            continue
+        top = np.concatenate([raw[c_tl, sel], raw[c_tr, sel, :, ov:]], axis=2)
+        bot = np.concatenate([raw[c_bl, sel, ov:], raw[c_br, sel, ov:, ov:]], axis=2)
+        stitched[sel] = np.concatenate([top, bot], axis=1)
+
+    if grid._background is not None:
+        stitched = np.clip(
+            stitched.astype(np.float32) - grid._background[np.newaxis], 0, None,
+        ).astype(stitched.dtype)
+
+    flat = stitched.reshape(chunk_len, -1).astype(np.int32)
+    mins = flat.min(axis=1)[:, None, None]
+    maxs = flat.max(axis=1)[:, None, None]
+    scales = 256.0 / (maxs - mins + 1).clip(1)
+    frames_8bit = ((stitched.astype(np.int32) - mins) * scales).clip(0, 255).astype(np.uint8)
+
+    frames_padded = np.pad(frames_8bit, [(0, 0), (half, half), (half, half)], mode='edge')
+    n_embryos = len(centers)
+    crops = np.empty((chunk_len, n_embryos, roi_size, roi_size), dtype=np.uint8)
+    for e, (cx, cy) in enumerate(centers):
+        cy_p, cx_p = int(cy) + half, int(cx) + half
+        crops[:, e] = frames_padded[:, cy_p - half: cy_p + half,
+                                        cx_p - half: cx_p + half]
+
+    return frame_start, crops
+
+
+def _preload_crops(
+    image_path: str | Path,
+    overlap: int,
+    background: Optional[np.ndarray],
+    centers: np.ndarray,
+    roi_size: int,
+    n_frames: int,
+    n_workers: int = 8,
+    chunk_size: int = 100,
+) -> np.ndarray:
+    """Pre-load all embryo crops into RAM using parallel subprocesses.
+
+    Each worker opens its own NDTiffGrid (independent NFS connection) and
+    reads a disjoint range of frames, so N workers achieve up to N× the
+    single-process read throughput.  'spawn' start method is used to avoid
+    inheriting CUDA or file-handle state from the parent.
+
+    Parameters
+    ----------
+    image_path : str or Path
+        Path passed directly to NDTiffGrid in each worker.
+    overlap : int
+    background : np.ndarray or None
+    centers : np.ndarray, shape (N, 2)
+    roi_size : int
+    n_frames : int
+    n_workers : int
+        Parallel reader processes (default 8).
+    chunk_size : int
+        Frames per submitted task (default 100).  Smaller → finer progress
+        bar granularity; larger → less IPC overhead.
+
+    Returns
+    -------
+    np.ndarray, shape (n_frames, N_embryos, roi_size, roi_size), dtype uint8
+    """
+    n_embryos = len(centers)
+    crops_all = np.empty((n_frames, n_embryos, roi_size, roi_size), dtype=np.uint8)
+    image_path = str(image_path)
+
+    chunks = [
+        (s, min(s + chunk_size, n_frames), image_path, overlap, background, centers, roi_size)
+        for s in range(0, n_frames, chunk_size)
+    ]
+
+    with tqdm(total=n_frames, desc='Pre-loading crops') as pbar:
+        if n_workers <= 1:
+            # Single-process path: no subprocess overhead, good for local data.
+            for chunk_args in chunks:
+                frame_start, crops = _worker_load_chunk(*chunk_args)
+                chunk_len = crops.shape[0]
+                crops_all[frame_start: frame_start + chunk_len] = crops
+                pbar.update(chunk_len)
+        else:
+            # Multi-process path: each worker opens an independent NFS connection.
+            ctx = mp.get_context('spawn')
+            with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
+                futs = {pool.submit(_worker_load_chunk, *c): c for c in chunks}
+                for fut in as_completed(futs):
+                    frame_start, crops = fut.result()
+                    chunk_len = crops.shape[0]
+                    crops_all[frame_start: frame_start + chunk_len] = crops
+                    pbar.update(chunk_len)
+
+    return crops_all
+
+
 def _boxes_to_centers(boxes: np.ndarray) -> np.ndarray:
     """Compute (cx, cy) centres from N×4 [x1,y1,x2,y2] boxes.
 
@@ -210,6 +342,7 @@ def run(
     threshold: float = 0.5,
     min_run: int = 5,
     batch_size: int = 64,
+    n_workers: int = 8,
     logger=None,
     **kwargs,
 ) -> None:
@@ -250,6 +383,25 @@ def run(
     n_embryos = len(boxes)
     logger.info(f'Loaded {n_embryos} fixed embryo ROIs from {rois_fixed_path}')
 
+    bf_path = path_bf_pointer(data_dir)
+    grid = NDTiffGrid(bf_path)
+    n_frames = grid.sequence_size()
+    logger.info(f'Processing {n_frames} frames')
+
+    # predictions[embryo_id][frame] = 0|1
+    all_preds = np.zeros((n_embryos, n_frames), dtype=np.uint8)
+
+    # Pack multiple frames per GPU call so the batch is large enough to saturate the GPU.
+    frames_per_batch = max(1, batch_size // max(n_embryos, 1))
+
+    # Phase 1: parallel I/O — load all crops into RAM before CUDA init so that
+    # worker processes are spawned without any CUDA context in the parent.
+    crops_all = _preload_crops(
+        bf_path, grid.overlap, grid._background, centers, roi_size, n_frames,
+        n_workers=n_workers,
+    )
+    logger.info('All crops pre-loaded into RAM; starting GPU inference')
+
     device_str = 'cuda' if torch.cuda.is_available() else 'cpu'
     device = torch.device(device_str)
     logger.info(f'Using device: {device_str}')
@@ -260,63 +412,28 @@ def run(
     except Exception:
         pass  # compile unavailable in this build
 
-    grid = NDTiffGrid(path_bf_pointer(data_dir))
-    n_frames = grid.sequence_size()
-    logger.info(f'Processing {n_frames} frames')
+    # Phase 2: GPU inference from in-memory array — no I/O.
+    def _crops_to_tensor(crops: np.ndarray) -> torch.Tensor:
+        """Convert (B*N, H, W) uint8 crops to (B*N, 3, H, W) float32 tensor."""
+        t = torch.from_numpy(crops.astype(np.float32) / 255.0)
+        return t.unsqueeze(1).expand(-1, 3, -1, -1).contiguous()
 
-    # predictions[embryo_id][frame] = 0|1
-    all_preds = np.zeros((n_embryos, n_frames), dtype=np.uint8)
-
-    # Pack multiple frames per GPU call so the batch is large enough to saturate the GPU.
-    frames_per_batch = max(1, batch_size // max(n_embryos, 1))
-    # Keep this many frames prefetched; 8 workers load tiles in parallel (numpy releases GIL).
-    PREFETCH = max(frames_per_batch * 4, 32)
-    N_IO_WORKERS = 8
-
-    def _frames_to_tensor(frames: list) -> torch.Tensor:
-        """Stack crops from multiple frames into one (B*N, 3, H, W) tensor."""
-        parts = []
-        for frame in frames:
-            crops = _crop_all_centers(frame, centers, roi_size)  # (N, H, W) uint8
-            t = torch.from_numpy(crops.astype(np.float32) / 255.0)
-            parts.append(t.unsqueeze(1).expand(-1, 3, -1, -1).contiguous())
-        return torch.cat(parts, dim=0)
-
-    with torch.no_grad(), ThreadPoolExecutor(max_workers=N_IO_WORKERS) as pool:
-        # Sliding-window prefetch: keep PREFETCH futures in flight at all times.
-        pending: deque = deque()
-        next_submit = 0
-
-        def _submit_up_to(limit: int) -> None:
-            nonlocal next_submit
-            while len(pending) < limit and next_submit < n_frames:
-                pending.append((next_submit, pool.submit(grid.__getitem__, next_submit)))
-                next_submit += 1
-
-        _submit_up_to(PREFETCH)
-
+    with torch.no_grad(), tqdm(total=n_frames, desc='Classifying hatch') as pbar:
         t_start = 0
-        with tqdm(total=n_frames, desc='Classifying hatch') as pbar:
-            while t_start < n_frames:
-                t_end = min(t_start + frames_per_batch, n_frames)
+        while t_start < n_frames:
+            t_end = min(t_start + frames_per_batch, n_frames)
+            # crops_all[t_start:t_end] shape: (chunk, N, H, W) → reshape to (chunk*N, H, W)
+            chunk = crops_all[t_start:t_end].reshape(-1, roi_size, roi_size)
+            batch = _crops_to_tensor(chunk).to(device)
+            logits = model(batch)
+            probs = torch.softmax(logits, dim=1)[:, 1].cpu().numpy()
+            preds = (probs >= threshold).astype(np.uint8)
 
-                # Collect the next frames_per_batch frames (already prefetched).
-                frames = []
-                for _ in range(t_end - t_start):
-                    _t, fut = pending.popleft()
-                    frames.append(fut.result())
-                    _submit_up_to(PREFETCH)  # refill window immediately
+            for i, t in enumerate(range(t_start, t_end)):
+                all_preds[:, t] = preds[i * n_embryos: (i + 1) * n_embryos]
 
-                batch = _frames_to_tensor(frames).to(device)
-                logits = model(batch)
-                probs = torch.softmax(logits, dim=1)[:, 1].cpu().numpy()
-                preds = (probs >= threshold).astype(np.uint8)
-
-                for i, t in enumerate(range(t_start, t_end)):
-                    all_preds[:, t] = preds[i * n_embryos: (i + 1) * n_embryos]
-
-                pbar.update(t_end - t_start)
-                t_start = t_end
+            pbar.update(t_end - t_start)
+            t_start = t_end
 
     # Determine hatch frame per embryo
     hatch_frames = []
@@ -476,5 +593,8 @@ if __name__ == '__main__':
                         help='Min consecutive hatching frames for hatch event (default: 5)')
     parser.add_argument('--batch_size', type=int, default=64,
                         help='Crops per forward pass (default: 64)')
+    parser.add_argument('--n_workers', type=int, default=8,
+                        help='Parallel reader processes for pre-loading (default: 8). '
+                             'Use 1 for local data to skip subprocess overhead.')
     args = parser.parse_args()
     MODES[args.mode](**vars(args))
