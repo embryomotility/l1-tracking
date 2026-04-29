@@ -245,10 +245,76 @@ def save_checkpoint(
     torch.save(checkpoint, path)
     print(f'Checkpoint saved to {path} (epoch {epoch})')
 
+def _resolve(cli_val, cfg, key: str, cast, fallback):
+    """Return CLI value if set, else config [training] value, else fallback.
+
+    Args:
+        cli_val: Value from argparse (None when the user did not pass the flag).
+        cfg: Loaded ConfigParser instance.
+        key: Key name in the [training] section.
+        cast: Python type (int, float, bool) used to fetch from cfg.
+        fallback: Hardcoded default when neither CLI nor config supplies a value.
+
+    Returns:
+        Resolved parameter value with type ``cast``.
+    """
+    if cli_val is not None:
+        return cli_val
+    try:
+        if cast is bool:
+            return cfg.getboolean('training', key)
+        elif cast is int:
+            return cfg.getint('training', key)
+        elif cast is float:
+            return cfg.getfloat('training', key)
+        else:
+            return cfg.get('training', key)
+    except Exception:
+        return fallback
+
+
 def train(args):
     cfg = cfg_parse.load(args.ini)
 
-    transform      = get_train_transform(use_augmentation=args.augment)
+    # Resolve every training parameter: CLI > [training] section > hardcoded default
+    p_batch_size         = _resolve(args.batch_size,          cfg, 'batch_size',          int,   5)
+    p_num_workers        = _resolve(args.num_workers,         cfg, 'num_workers',          int,   4)
+    p_num_epochs         = _resolve(args.num_epochs,          cfg, 'num_epochs',           int,   5)
+    p_lr                 = _resolve(args.lr,                  cfg, 'lr',                   float, 0.005)
+    p_lr_step_size       = _resolve(args.lr_step_size,        cfg, 'lr_step_size',         int,   3)
+    p_lr_gamma           = _resolve(args.lr_gamma,            cfg, 'lr_gamma',             float, 0.1)
+    p_augment            = _resolve(args.augment,             cfg, 'augment',              bool,  False)
+    p_mixed_precision    = _resolve(args.mixed_precision,     cfg, 'mixed_precision',      bool,  False)
+    p_checkpoint_interval= _resolve(args.checkpoint_interval, cfg, 'checkpoint_interval',  int,   0)
+    p_grad_clip          = _resolve(args.grad_clip,           cfg, 'grad_clip',            float, 0.0)
+    p_patience           = _resolve(args.early_stop_patience, cfg, 'early_stop_patience',  int,   0)
+    p_min_delta          = _resolve(args.early_stop_min_delta,cfg, 'early_stop_min_delta', float, 1e-4)
+
+    training_params = {
+        'ini':                   args.ini,
+        'batch_size':            p_batch_size,
+        'num_workers':           p_num_workers,
+        'num_epochs':            p_num_epochs,
+        'lr':                    p_lr,
+        'lr_step_size':          p_lr_step_size,
+        'lr_gamma':              p_lr_gamma,
+        'augment':               p_augment,
+        'mixed_precision':       p_mixed_precision,
+        'checkpoint_interval':   p_checkpoint_interval,
+        'grad_clip':             p_grad_clip,
+        'early_stop_patience':   p_patience,
+        'early_stop_min_delta':  p_min_delta,
+    }
+
+    root = cfg['structure']['root']
+    params_path = os.path.join(root, 'training_params.json')
+    os.makedirs(root, exist_ok=True)
+    with open(params_path, 'w') as f:
+        json.dump(training_params, f, indent=2)
+    print(f'Training parameters written to {params_path}')
+    print(json.dumps(training_params, indent=2))
+
+    transform      = get_train_transform(use_augmentation=p_augment)
     transform_test = get_test_transform()
 
     crop_h = cfg.getint('preprocessing', 'crop_h', fallback=0)
@@ -267,18 +333,16 @@ def train(args):
     num_classes = cfg_parse.num_classes(cfg)
     model = pretrained_model(num_classes)
 
-    ## Mostly boiler plate code beyond here ##
-
     dl = torch.utils.data.DataLoader(dataset,
-                                     batch_size=args.batch_size,
+                                     batch_size=p_batch_size,
                                      shuffle=True,
-                                     num_workers=args.num_workers,
+                                     num_workers=p_num_workers,
                                      collate_fn=collate_fn)
 
     dl_test = torch.utils.data.DataLoader(dataset_test,
-                                          batch_size=args.batch_size,
+                                          batch_size=p_batch_size,
                                           shuffle=False,
-                                          num_workers=args.num_workers,
+                                          num_workers=p_num_workers,
                                           collate_fn=collate_fn)
 
     device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
@@ -286,39 +350,34 @@ def train(args):
     model.to(device)
 
     # construct an optimizer
-    params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.SGD(params, lr=args.lr,
+    model_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.SGD(model_params, lr=p_lr,
                                 momentum=0.9, weight_decay=0.0005)
 
     # gradient clipping via pre-step hook (requires PyTorch >= 2.0)
-    if args.grad_clip > 0.0:
-        params_to_clip = params
+    if p_grad_clip > 0.0:
         if hasattr(optimizer, 'register_step_pre_hook'):
             optimizer.register_step_pre_hook(
-                lambda opt, _: torch.nn.utils.clip_grad_norm_(params_to_clip, args.grad_clip)
+                lambda opt, _: torch.nn.utils.clip_grad_norm_(model_params, p_grad_clip)
             )
         else:
             print('Warning: gradient clipping requires PyTorch >= 2.0; skipping.')
 
-    # learning rate scheduler: decrease LR by args.lr_gamma every args.lr_step_size epochs
+    # learning rate scheduler: decrease LR by p_lr_gamma every p_lr_step_size epochs
     lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer,
-                                                   step_size=args.lr_step_size,
-                                                   gamma=args.lr_gamma)
+                                                   step_size=p_lr_step_size,
+                                                   gamma=p_lr_gamma)
 
     # mixed precision scaler (GPU only; engine.py already handles autocast/scaler logic)
     scaler: Optional[torch.cuda.amp.GradScaler] = None
-    if args.mixed_precision and torch.cuda.is_available():
+    if p_mixed_precision and torch.cuda.is_available():
         scaler = torch.cuda.amp.GradScaler()
         print('Mixed precision training enabled.')
-
-    num_epochs = args.num_epochs
-    patience = args.early_stop_patience
-    min_delta = args.early_stop_min_delta
 
     best_loss = float('inf')
     epochs_without_improvement = 0
 
-    for epoch in range(num_epochs):
+    for epoch in range(p_num_epochs):
         # training for one epoch
         metric_logger = train_one_epoch(model, optimizer, dl, device, epoch, print_freq=10, scaler=scaler)
         # update the learning rate
@@ -327,28 +386,28 @@ def train(args):
         evaluate(model, dl_test, device=device)
 
         # periodic checkpoint
-        if args.checkpoint_interval > 0 and (epoch + 1) % args.checkpoint_interval == 0:
+        if p_checkpoint_interval > 0 and (epoch + 1) % p_checkpoint_interval == 0:
             base = os.path.splitext(cfg_parse.model_path(cfg))[0]
             save_checkpoint(model, optimizer, lr_scheduler, epoch,
                             f'{base}_epoch{epoch:03d}.pth', scaler)
 
         # early stopping
-        if patience > 0:
+        if p_patience > 0:
             epoch_loss = metric_logger.loss.global_avg
-            if epoch_loss < best_loss - min_delta:
+            if epoch_loss < best_loss - p_min_delta:
                 best_loss = epoch_loss
                 epochs_without_improvement = 0
                 torch.save(model.state_dict(), cfg_parse.model_path(cfg))
                 print(f'[EarlyStopping] New best loss {best_loss:.4f} at epoch {epoch}; model saved.')
             else:
                 epochs_without_improvement += 1
-                print(f'[EarlyStopping] No improvement for {epochs_without_improvement}/{patience} epochs '
+                print(f'[EarlyStopping] No improvement for {epochs_without_improvement}/{p_patience} epochs '
                       f'(loss={epoch_loss:.4f}, best={best_loss:.4f}).')
-                if epochs_without_improvement >= patience:
+                if epochs_without_improvement >= p_patience:
                     print(f'[EarlyStopping] Stopping at epoch {epoch}.')
                     break
 
-    if patience == 0:
+    if p_patience == 0:
         torch.save(model.state_dict(), cfg_parse.model_path(cfg))
         print(f'Saved model to {cfg_parse.model_path(cfg)}')
 
@@ -401,104 +460,104 @@ if __name__=="__main__":
                         action = 'store',
                         dest= 'batch_size',
                         required = False,
-                        default = 5,
+                        default = None,
                         type = int,
-                        help = "Batch size for training"
+                        help = "Batch size for training (overrides [training] batch_size in ini)"
                         )
 
     parser.add_argument('-n','--num_workers',
                         action = 'store',
                         dest= 'num_workers',
                         required = False,
-                        default = 4,
+                        default = None,
                         type = int,
-                        help = "Number of cpu workers for training"
+                        help = "Number of cpu workers for training (overrides [training] num_workers in ini)"
                         )
 
     parser.add_argument('-e','--num_epochs',
                         action = 'store',
                         dest= 'num_epochs',
                         required = False,
-                        default = 5,
+                        default = None,
                         type = int,
-                        help = "Number of training epochs"
+                        help = "Number of training epochs (overrides [training] num_epochs in ini)"
                         )
 
     parser.add_argument('--lr',
                         action = 'store',
                         dest = 'lr',
                         required = False,
-                        default = 0.005,
+                        default = None,
                         type = float,
-                        help = "Initial learning rate for SGD optimizer"
+                        help = "Initial learning rate for SGD optimizer (overrides [training] lr in ini)"
                         )
 
     parser.add_argument('--lr_step_size',
                         action = 'store',
                         dest = 'lr_step_size',
                         required = False,
-                        default = 3,
+                        default = None,
                         type = int,
-                        help = "Decay LR every N epochs (StepLR step_size)"
+                        help = "Decay LR every N epochs (overrides [training] lr_step_size in ini)"
                         )
 
     parser.add_argument('--lr_gamma',
                         action = 'store',
                         dest = 'lr_gamma',
                         required = False,
-                        default = 0.1,
+                        default = None,
                         type = float,
-                        help = "LR decay multiplier at each step (StepLR gamma)"
+                        help = "LR decay multiplier at each step (overrides [training] lr_gamma in ini)"
                         )
 
     parser.add_argument('--augment',
                         action = 'store_true',
                         dest = 'augment',
-                        default = False,
-                        help = "Enable training augmentation (photometric distort + random horizontal flip)"
+                        default = None,
+                        help = "Enable training augmentation; overrides [training] augment in ini"
                         )
 
     parser.add_argument('--mixed_precision',
                         action = 'store_true',
                         dest = 'mixed_precision',
-                        default = False,
-                        help = "Enable AMP mixed-precision training with GradScaler (GPU only)"
+                        default = None,
+                        help = "Enable AMP mixed-precision training (overrides [training] mixed_precision in ini)"
                         )
 
     parser.add_argument('--checkpoint_interval',
                         action = 'store',
                         dest = 'checkpoint_interval',
                         required = False,
-                        default = 0,
+                        default = None,
                         type = int,
-                        help = "Save a full training checkpoint every N epochs (0 = disabled)"
+                        help = "Save a full checkpoint every N epochs (overrides [training] checkpoint_interval in ini)"
                         )
 
     parser.add_argument('--grad_clip',
                         action = 'store',
                         dest = 'grad_clip',
                         required = False,
-                        default = 0.0,
+                        default = None,
                         type = float,
-                        help = "Max gradient norm for clipping (0.0 = disabled; recommended: 10.0)"
+                        help = "Max gradient norm for clipping (overrides [training] grad_clip in ini)"
                         )
 
     parser.add_argument('--early_stop_patience',
                         action = 'store',
                         dest = 'early_stop_patience',
                         required = False,
-                        default = 0,
+                        default = None,
                         type = int,
-                        help = "Stop if loss does not improve for N consecutive epochs (0 = disabled)"
+                        help = "Early-stop patience in epochs (overrides [training] early_stop_patience in ini)"
                         )
 
     parser.add_argument('--early_stop_min_delta',
                         action = 'store',
                         dest = 'early_stop_min_delta',
                         required = False,
-                        default = 1e-4,
+                        default = None,
                         type = float,
-                        help = "Minimum loss decrease to count as improvement for early stopping"
+                        help = "Min loss delta for early stopping (overrides [training] early_stop_min_delta in ini)"
                         )
 
     args = parser.parse_args()

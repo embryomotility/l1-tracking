@@ -61,6 +61,7 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pipemanager.imgstruct import NDTiffGrid
+from tracking import path_flagged_frames
 
 _DETECTOR_SUBDIRS: dict[str, str] = {
     'embryo': 'embryo',
@@ -129,6 +130,30 @@ def _save_manifest(out_dir: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+def _discover_flagged_frames(data_dir: Path, ann_dir: Path) -> list[int]:
+    """Return flagged frame indices that also have an annotation file in *ann_dir*.
+
+    Args:
+        data_dir: Root of the annotated acquisition (contains ``processing/``).
+        ann_dir: Directory containing ``masks_{idx:04d}.json`` annotation files.
+
+    Returns:
+        Sorted list of integer frame indices that are both flagged and annotated.
+
+    Raises:
+        FileNotFoundError: If ``flagged_frames.json`` does not exist.
+    """
+    fp = path_flagged_frames(str(data_dir))
+    if not fp.exists():
+        raise FileNotFoundError(f"No flagged_frames.json found at {fp}")
+    with open(fp) as f:
+        flagged: list[int] = json.load(f)
+    return sorted(
+        idx for idx in flagged
+        if (ann_dir / f'masks_{idx:04d}.json').exists()
+    )
+
+
 def _discover_frames(ann_dir: Path) -> list[int]:
     """Return sorted frame indices from mask JSON filenames in *ann_dir*.
 
@@ -172,6 +197,7 @@ def append(
     out_dir: str,
     frames: list[int] | None = None,
     all_frames: bool = False,
+    flagged: bool = False,
     test_fraction: float = 0.2,
     corrected: bool = True,
     seed: int = 42,
@@ -185,8 +211,11 @@ def append(
         out_dir: Repository root (previously initialized by
             ``prepare_training_json.py``).
         frames: Explicit list of frame indices to append. Mutually exclusive
-            with *all_frames*.
+            with *all_frames* and *flagged*.
         all_frames: If ``True``, discover all annotated frames in the dataset.
+        flagged: If ``True``, append only frames listed in
+            ``flagged_frames.json`` that have also been annotated by
+            ``add_detections.py``.
         test_fraction: Fraction of datasets assigned entirely to the test
             split (default 0.2).  All frames from one dataset go to the same
             split to prevent data leakage between nearly-identical frames.
@@ -196,10 +225,11 @@ def append(
     """
     if detector not in _DETECTOR_SUBDIRS:
         raise ValueError(f"detector must be 'embryo' or 'larva', got {detector!r}")
-    if frames is not None and all_frames:
-        raise ValueError("Specify either --frames or --all_frames, not both.")
-    if frames is None and not all_frames:
-        raise ValueError("Specify either --frames or --all_frames.")
+    n_sources = sum([frames is not None, all_frames, flagged])
+    if n_sources > 1:
+        raise ValueError("Specify exactly one of --frames, --all_frames, or --flagged.")
+    if n_sources == 0:
+        raise ValueError("Specify one of --frames, --all_frames, or --flagged.")
 
     data_dir = Path(data_dir).resolve()
     out_dir = Path(out_dir)
@@ -214,6 +244,9 @@ def append(
 
     if all_frames:
         frames = _discover_frames(ann_dir)
+    elif flagged:
+        frames = _discover_flagged_frames(data_dir, ann_dir)
+        print(f"  {len(frames)} flagged+annotated frames found.")
 
     rng = random.Random(seed ^ hash(str(data_dir)))
     # For larva, split per-frame; for embryo, split per-dataset to avoid
@@ -307,6 +340,14 @@ if __name__ == '__main__':
         action='store_true',
         help='Append all annotated frames discovered in data_dir',
     )
+    frame_group.add_argument(
+        '--flagged',
+        action='store_true',
+        help=(
+            'Append only frames listed in flagged_frames.json that have '
+            'been corrected with add_detections.py'
+        ),
+    )
 
     parser.add_argument(
         '--test_fraction',
@@ -332,6 +373,7 @@ if __name__ == '__main__':
         out_dir=args.out_dir,
         frames=args.frames,
         all_frames=args.all_frames,
+        flagged=args.flagged,
         test_fraction=args.test_fraction,
         corrected=not args.not_corrected,
         seed=args.seed,

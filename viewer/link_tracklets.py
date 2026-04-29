@@ -757,6 +757,7 @@ def main() -> None:
     frame_idx               = 0
     show_rois               = True
     show_tracks             = True
+    shift_held              = False
     boxes, masks, labels    = _load_detections(frame_idx, data_dir)
 
     # Mutable container for the current frame index passed to mouse callback.
@@ -776,7 +777,18 @@ def main() -> None:
             cv2.imshow("link_tracklets", canvas)
             state.needs_redraw = False
 
-        key = cv2.waitKey(30) & 0xFF
+        raw_key = cv2.waitKey(30)
+        if raw_key == -1:
+            continue
+        key = raw_key & 0xFF
+        # On this Linux/X11 backend, Shift fires as a separate event (0xE1/0xE2).
+        # Track it and apply uppercase on the following letter.
+        if raw_key in (225, 226):   # Left / Right Shift keycodes
+            shift_held = True
+            continue
+        if shift_held and ord('a') <= key <= ord('z'):
+            key -= 32
+        shift_held = False
         frame_ref['frame_idx'] = frame_idx
 
         if key in (KEY_QUIT, 27):

@@ -719,6 +719,7 @@ def main() -> None:
     frame_idx   = 0
     show_rois   = True
     show_tracks = False
+    shift_held  = False
     boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
     cv2.namedWindow("tracks_viewer", cv2.WINDOW_AUTOSIZE)
@@ -734,7 +735,18 @@ def main() -> None:
         )
         cv2.imshow("tracks_viewer", canvas)
 
-        key = cv2.waitKey(0) & 0xFF
+        raw_key = cv2.waitKey(0)
+        if raw_key == -1:
+            continue
+        key = raw_key & 0xFF
+        # On this Linux/X11 backend, Shift fires as a separate event (0xE1/0xE2).
+        # Track it and apply uppercase on the following letter.
+        if raw_key in (225, 226):   # Left / Right Shift keycodes
+            shift_held = True
+            continue
+        if shift_held and ord('a') <= key <= ord('z'):
+            key -= 32
+        shift_held = False
 
         if key in (KEY_QUIT, 27):  # q or Esc
             break

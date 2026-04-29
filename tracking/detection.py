@@ -170,13 +170,11 @@ def predict_detection_bb(
     """
     scores = pred['scores'].cpu().data.numpy()
     keep = scores >= threshold
+    # Track original pred indices so we can index pred['masks'] by scalar later,
+    # avoiding a full-frame (N, H, W) intermediate array.
+    keep_idx = np.where(keep)[0]
 
     boxes = pred['boxes'][keep].long().cpu().data.numpy()
-    masks = (
-        (pred['masks'][keep] > 0.5).squeeze(1).cpu().data.numpy().astype(np.uint8)
-        if 'masks' in pred
-        else None
-    )
     labels = (
         pred['labels'][keep].cpu().data.numpy().astype(np.uint8)
         if 'labels' in pred
@@ -215,31 +213,35 @@ def predict_detection_bb(
     # Greedy NMS on fixed-size boxes to remove duplicates for the same object.
     # Mask R-CNN returns detections score-sorted, so earlier boxes are higher
     # confidence and are preferred.
+    kept = np.arange(n, dtype=int)
     if n > 1 and nms_iou_threshold < 1.0:
         bt = torch.tensor(B, dtype=torch.float32)
         iou = torchvision.ops.box_iou(bt, bt).numpy()
-        kept = []
+        kept_list = []
         suppressed = np.zeros(n, dtype=bool)
         for i in range(n):
             if suppressed[i]:
                 continue
-            kept.append(i)
+            kept_list.append(i)
             for j in range(i + 1, n):
                 if iou[i, j] > nms_iou_threshold:
                     suppressed[j] = True
-        kept = np.array(kept, dtype=int)
+        kept = np.array(kept_list, dtype=int)
         B = B[kept]
-        if masks is not None:
-            masks = masks[kept]
         if labels is not None:
             labels = labels[kept]
         n = len(kept)
 
-    M = np.zeros((n, roi_h, roi_w), dtype=np.uint8) if masks is not None else None
-    if M is not None:
+    # Crop masks one ROI at a time directly from the float32 model output.
+    # This avoids materialising a full-frame (N, H, W) intermediate bool/uint8
+    # array (~160 MB for a 2008×2008 frame with 20 detections).
+    M = None
+    if 'masks' in pred:
+        M = np.zeros((n, roi_h, roi_w), dtype=np.uint8)
         for i in range(n):
             x0, y0, x1, y1 = B[i]
-            M[i] = masks[i, y0:y1, x0:x1]
+            orig = int(keep_idx[kept[i]])
+            M[i] = (pred['masks'][orig, 0, y0:y1, x0:x1].cpu().numpy() > 0.5).astype(np.uint8)
 
     return B, M, labels
 
@@ -417,7 +419,10 @@ def decode_masks(rles: list[dict]) -> np.ndarray:
     ----------
     rles : list[dict]
         List of RLE dicts with ``'size'`` (``[H, W]``) and ``'counts'`` (str),
-        as produced by :func:`encode_masks`.
+        as produced by :func:`encode_masks` or :func:`encode_masks_list`.
+        When all masks share the same size the batch decode path is used;
+        otherwise each is decoded individually and zero-padded to a uniform
+        ``(H_max, W_max)`` so the returned array is always ``(N, H, W)``.
 
     Returns
     -------
@@ -430,5 +435,15 @@ def decode_masks(rles: list[dict]) -> np.ndarray:
         {'size': r['size'], 'counts': r['counts'].encode('utf-8')}
         for r in rles
     ]
-    arr: np.ndarray = coco_mask.decode(decoded_rles)  # (H, W, N)
-    return arr.transpose(2, 0, 1).astype(np.uint8)    # (N, H, W)
+    sizes = [tuple(r['size']) for r in rles]
+    if len(set(sizes)) == 1:
+        arr: np.ndarray = coco_mask.decode(decoded_rles)  # (H, W, N)
+        return arr.transpose(2, 0, 1).astype(np.uint8)    # (N, H, W)
+    # Variable-size masks: decode individually and pad to uniform shape.
+    h_max = max(s[0] for s in sizes)
+    w_max = max(s[1] for s in sizes)
+    out = np.zeros((len(rles), h_max, w_max), dtype=np.uint8)
+    for i, rle in enumerate(decoded_rles):
+        m = coco_mask.decode(rle).astype(np.uint8)  # (H_i, W_i)
+        out[i, : m.shape[0], : m.shape[1]] = m
+    return out

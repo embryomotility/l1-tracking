@@ -41,15 +41,10 @@ import sys
 import os
 import argparse
 import json
-import itertools
 from inspect import getmembers, isfunction
 from pathlib import Path
 from typing import Optional
 import logging
-import threading
-import queue
-import concurrent.futures
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -107,21 +102,30 @@ def _to_tensor(img: np.ndarray) -> torch.Tensor:
     return T.functional.to_tensor(img)
 
 
-def _save_worker(
-        save_q: queue.Queue,
+def _save_frame(
+        i: int,
+        boxes: np.ndarray,
+        masks,
+        labels,
+        data_dir: str,
         path_rois_fn,
         path_masks_fn,
         path_labels_fn,
 ) -> None:
-    """Consume result tuples from *save_q* and write per-frame output files.
-
-    Runs in a background thread to overlap disk I/O with GPU inference on the
-    main thread.  A ``None`` sentinel signals that all frames have been processed.
+    """Write per-frame detection outputs to disk.
 
     Parameters
     ----------
-    save_q : queue.Queue
-        Queue of ``(i, boxes, masks, labels, data_dir)`` tuples.
+    i : int
+        Frame index.
+    boxes : np.ndarray
+        Detected bounding boxes, shape ``(N, 4)``.
+    masks : np.ndarray or None
+        Binary masks for each detection; ``None`` if no detections.
+    labels : np.ndarray or None
+        Class labels for each detection; ``None`` if no detections.
+    data_dir : str
+        Root data directory.
     path_rois_fn : callable
         Detector-specific path function for ROI files.
     path_masks_fn : callable
@@ -129,94 +133,17 @@ def _save_worker(
     path_labels_fn : callable
         Detector-specific path function for label files.
     """
-    while True:
-        item = save_q.get()
-        if item is None:
-            break
-        i, boxes, masks, labels, data_dir = item
-        np.save(str(path_rois_fn(i, data_dir)), boxes)
-        if masks is not None:
-            payload = {
-                'boxes': boxes.tolist(),
-                'labels': labels.tolist() if labels is not None else [],
-                'masks': encode_masks(masks),
-            }
-            with open(str(path_masks_fn(i, data_dir)), 'w') as fh:
-                json.dump(payload, fh)
-        if labels is not None:
-            np.save(str(path_labels_fn(i, data_dir)), labels)
-
-
-def _loader_worker(
-        grid: NDTiffGrid,
-        indices: list,
-        q: queue.Queue,
-        num_threads: int = 4,
-        crop_h: int = 0,
-        crop_w: int = 0,
-) -> None:
-    """Load frames from *grid* concurrently and push ``(idx, tensor, x0, y0)`` tuples to *q*.
-
-    Uses a ``ThreadPoolExecutor`` to issue multiple tile reads in parallel,
-    overlapping network round-trips across frames.  Frames are enqueued as
-    soon as they finish loading (out-of-order delivery is fine because
-    detection and saving are per-frame independent).  Pushes ``None`` as a
-    sentinel after all frames have been enqueued.
-
-    When *crop_h* and *crop_w* are both non-zero the raw frame is cropped to
-    a centered ``(crop_h × crop_w)`` region before tensor conversion; the crop
-    origin ``(x0, y0)`` is included in each enqueued tuple so the consumer
-    can translate detected boxes back to full-image coordinates.
-
-    Parameters
-    ----------
-    grid : NDTiffGrid
-        Loaded image grid; ``grid[i]`` triggers the disk read and tile stitch.
-    indices : list[int]
-        Frame indices to load.
-    q : queue.Queue
-        Bounded queue shared with the inference thread.  ``maxsize`` controls
-        how many pre-loaded tensors can be buffered before the loader blocks.
-    num_threads : int
-        Number of concurrent loader threads (default 4).
-    crop_h : int
-        Center-crop height in pixels; 0 disables cropping (default 0).
-    crop_w : int
-        Center-crop width in pixels; 0 disables cropping (default 0).
-    """
-    def _load(i: int) -> tuple[int, torch.Tensor, int, int]:
-        raw = grid[i]
-        if crop_h > 0 and crop_w > 0:
-            raw, x0, y0 = center_crop_frame(raw, crop_h, crop_w)
-        else:
-            x0, y0 = 0, 0
-        return i, _to_tensor(raw), x0, y0
-
-    # Keep at most num_threads*2 futures in flight so completed results
-    # (full image tensors) cannot accumulate unboundedly in RAM while
-    # q.put() blocks waiting for the inference thread to drain the queue.
-    max_inflight = num_threads * 2
-    idx_iter = iter(indices)
-
-    with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        pending: dict = {}
-        for i in itertools.islice(idx_iter, max_inflight):
-            pending[executor.submit(_load, i)] = i
-
-        while pending:
-            done_set = concurrent.futures.wait(
-                pending, return_when=concurrent.futures.FIRST_COMPLETED
-            ).done
-            for fut in done_set:
-                del pending[fut]
-                q.put(fut.result())  # blocks if queue full — backpressure to loader
-                try:
-                    i = next(idx_iter)
-                    pending[executor.submit(_load, i)] = i
-                except StopIteration:
-                    pass
-
-    q.put(None)  # sentinel — signals the consumer that loading is complete
+    np.save(str(path_rois_fn(i, data_dir)), boxes)
+    if masks is not None:
+        payload = {
+            'boxes': boxes.tolist(),
+            'labels': labels.tolist() if labels is not None else [],
+            'masks': encode_masks(masks),
+        }
+        with open(str(path_masks_fn(i, data_dir)), 'w') as fh:
+            json.dump(payload, fh)
+    if labels is not None:
+        np.save(str(path_labels_fn(i, data_dir)), labels)
 
 
 def detect(
@@ -226,7 +153,6 @@ def detect(
         roi_x: int,
         roi_y: int,
         threshold: float = 0.5,
-        load_threads: int = 4,
         crop_h: int = 0,
         crop_w: int = 0,
         logger: Optional[logging.Logger] = None,
@@ -240,6 +166,10 @@ def detect(
 
     * embryo: ``<data_dir>/processing/embryo/{rois,masks,labels}/``
     * larva:  ``<data_dir>/processing/larval/{rois,masks,labels}/``
+
+    Frames are processed sequentially — load, infer, save — one at a time
+    to avoid combined CPU+GPU power spikes that can trigger thermal or PSU
+    protection shutdowns.
 
     When *crop_h* and *crop_w* are both non-zero each frame is center-cropped
     before inference and detected box coordinates are translated back to
@@ -259,10 +189,6 @@ def detect(
         ROI height in pixels.
     threshold : float
         Detection confidence threshold (default 0.5).
-    load_threads : int
-        Number of concurrent frame loader threads (default 4).  Increase to
-        better utilise available network bandwidth when reading from a remote
-        drive.
     crop_h : int
         Center-crop height in pixels; 0 disables cropping (default 0).
     crop_w : int
@@ -296,42 +222,27 @@ def detect(
     if crop_h > 0 and crop_w > 0:
         logger.info(f'Center crop enabled: {crop_h}×{crop_w} (inference in crop-space; boxes saved in full-image space)')
 
-    load_q: queue.Queue = queue.Queue(maxsize=load_threads * 8)
-    loader = threading.Thread(
-        target=_loader_worker,
-        args=(grid, list(range(n_frames)), load_q, load_threads),
-        kwargs={'crop_h': crop_h, 'crop_w': crop_w},
-        daemon=True,
-    )
-    loader.start()
+    for i in tqdm(range(n_frames), desc=f'Detecting ({detector})'):
+        raw = grid[i]
+        x0, y0 = 0, 0
+        if crop_h > 0 and crop_w > 0:
+            raw, x0, y0 = center_crop_frame(raw, crop_h, crop_w)
 
-    save_q: queue.Queue = queue.Queue(maxsize=32)
-    saver = threading.Thread(
-        target=_save_worker,
-        args=(save_q, cfg['path_rois'], cfg['path_masks'], cfg['path_labels']),
-        daemon=True,
-    )
-    saver.start()
+        tensor = _to_tensor(raw).to(device)
+        with torch.no_grad():
+            pred = model([tensor])[0]
+        del tensor
 
-    with tqdm(total=n_frames, desc=f'Detecting ({detector})') as pbar:
-        while True:
-            item = load_q.get()
-            if item is None:
-                break
-            i, tensor, x0, y0 = item
-            tensor = tensor.to(device)
-            with torch.no_grad():
-                pred = model([tensor])[0]
-            boxes, masks, labels = predict_detection_bb(pred, threshold, box_dims, img_dims)
-            if x0 != 0 or y0 != 0:
-                boxes[:, [0, 2]] += x0
-                boxes[:, [1, 3]] += y0
-            save_q.put((i, boxes, masks, labels, data_dir))
-            pbar.update(1)
+        boxes, masks, labels = predict_detection_bb(pred, threshold, box_dims, img_dims)
+        del pred
 
-    save_q.put(None)
-    loader.join()
-    saver.join()
+        if x0 != 0 or y0 != 0:
+            boxes[:, [0, 2]] += x0
+            boxes[:, [1, 3]] += y0
+
+        _save_frame(i, boxes, masks, labels, data_dir,
+                    cfg['path_rois'], cfg['path_masks'], cfg['path_labels'])
+
     logger.info(f'{detector} detection complete.')
 
 
@@ -540,7 +451,6 @@ def parallel_detect(
         threshold: float = 0.5,
         job_id: int = 0,
         num_jobs: int = 1,
-        load_threads: int = 4,
         crop_h: int = 0,
         crop_w: int = 0,
         logger: Optional[logging.Logger] = None,
@@ -549,7 +459,8 @@ def parallel_detect(
 
     Splits the full frame range into *num_jobs* chunks and processes only
     chunk *job_id* (0-indexed).  Intended for parallel execution across
-    multiple processes or cluster jobs.
+    multiple processes or cluster jobs.  Within each job frames are processed
+    sequentially (load, infer, save) one at a time.
 
     When *crop_h* and *crop_w* are both non-zero each frame is center-cropped
     before inference and detected box coordinates are translated back to
@@ -573,8 +484,6 @@ def parallel_detect(
         0-indexed chunk index (default 0).
     num_jobs : int
         Total number of chunks (default 1).
-    load_threads : int
-        Number of concurrent frame loader threads (default 4).
     crop_h : int
         Center-crop height in pixels; 0 disables cropping (default 0).
     crop_w : int
@@ -614,42 +523,27 @@ def parallel_detect(
     if crop_h > 0 and crop_w > 0:
         logger.info(f'Center crop enabled: {crop_h}×{crop_w}')
 
-    load_q: queue.Queue = queue.Queue(maxsize=load_threads * 8)
-    loader = threading.Thread(
-        target=_loader_worker,
-        args=(grid, chunk, load_q, load_threads),
-        kwargs={'crop_h': crop_h, 'crop_w': crop_w},
-        daemon=True,
-    )
-    loader.start()
+    for i in tqdm(chunk, desc=f'Job {job_id} ({detector})'):
+        raw = grid[i]
+        x0, y0 = 0, 0
+        if crop_h > 0 and crop_w > 0:
+            raw, x0, y0 = center_crop_frame(raw, crop_h, crop_w)
 
-    save_q: queue.Queue = queue.Queue(maxsize=32)
-    saver = threading.Thread(
-        target=_save_worker,
-        args=(save_q, cfg['path_rois'], cfg['path_masks'], cfg['path_labels']),
-        daemon=True,
-    )
-    saver.start()
+        tensor = _to_tensor(raw).to(device)
+        with torch.no_grad():
+            pred = model([tensor])[0]
+        del tensor
 
-    with tqdm(total=len(chunk), desc=f'Job {job_id} ({detector})') as pbar:
-        while True:
-            item = load_q.get()
-            if item is None:
-                break
-            i, tensor, x0, y0 = item
-            tensor = tensor.to(device)
-            with torch.no_grad():
-                pred = model([tensor])[0]
-            boxes, masks, labels = predict_detection_bb(pred, threshold, box_dims, img_dims)
-            if x0 != 0 or y0 != 0:
-                boxes[:, [0, 2]] += x0
-                boxes[:, [1, 3]] += y0
-            save_q.put((i, boxes, masks, labels, data_dir))
-            pbar.update(1)
+        boxes, masks, labels = predict_detection_bb(pred, threshold, box_dims, img_dims)
+        del pred
 
-    save_q.put(None)
-    loader.join()
-    saver.join()
+        if x0 != 0 or y0 != 0:
+            boxes[:, [0, 2]] += x0
+            boxes[:, [1, 3]] += y0
+
+        _save_frame(i, boxes, masks, labels, data_dir,
+                    cfg['path_rois'], cfg['path_masks'], cfg['path_labels'])
+
     logger.info(f'Job {job_id} ({detector}) complete.')
 
 
@@ -721,13 +615,6 @@ if __name__ == '__main__':
                         default=1,
                         required=False,
                         help='Total chunks for parallel_detect (default: 1)')
-
-    parser.add_argument('--load_threads',
-                        dest='load_threads',
-                        type=int,
-                        default=4,
-                        required=False,
-                        help='Number of parallel frame loader threads (default: 4)')
 
     parser.add_argument('--crop_h',
                         dest='crop_h',

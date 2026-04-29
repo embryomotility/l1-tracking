@@ -37,6 +37,11 @@ def path_tmp_masks() -> Path:
     return _shm_dir() / 'masks.npy'
 
 
+def path_tmp_l1_background() -> Path:
+    """Return the shared-memory path for the L1 background array."""
+    return _shm_dir() / 'l1_background.npy'
+
+
 def path_bf_pointer(dataset_dir: Path) -> Path:
     fout = Path(dataset_dir) / 'bf_pointer'
     fout.parent.mkdir(parents=True, exist_ok=True)

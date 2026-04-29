@@ -66,7 +66,7 @@ BORDER_THICKNESS = 4
 # Detection filtering
 # ---------------------------------------------------------------------------
 
-LARVA_LABEL = 2
+LARVA_LABEL = 1
 
 
 def _filter_larvae(
