@@ -623,17 +623,12 @@ def validate(
         logger = setup_logging(data_dir, 'validate-hatch-classifier')
 
     hatch_path = path_embryo_hatch_frames(data_dir)
-    rois_path = path_embryo_rois_fixed(data_dir)
 
     if not hatch_path.exists():
         raise FileNotFoundError(f'hatch_frames.json not found: {hatch_path}')
-    if not rois_path.exists():
-        raise FileNotFoundError(f'rois_fixed.npy not found: {rois_path}')
 
     with open(str(hatch_path)) as fh:
         hatch_list = json.load(fh)
-    boxes = np.load(str(rois_path))
-    centers = _boxes_to_centers(boxes)
 
     grid = NDTiffGrid(path_bf_pointer(data_dir))
     n_frames = grid.sequence_size()
@@ -651,7 +646,7 @@ def validate(
     for row, entry in enumerate(hatch_list):
         roi_id = entry['roi_id']
         hf = entry.get('hatching_at_frame')
-        cx, cy = int(centers[roi_id, 0]), int(centers[roi_id, 1])
+        cx, cy = int(entry['cx']), int(entry['cy'])
 
         valid_hatch = hf is not None and hf >= 0
 
