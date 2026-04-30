@@ -18,6 +18,7 @@ Usage
 
 import argparse
 import csv
+import json
 import math
 import sys
 from pathlib import Path
@@ -33,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tracking.aux import (
     path_bf_pointer,
+    path_tracklet_links,
     path_worm_index,
     path_worm_tracks,
     path_validation_worm_tracks,
@@ -41,6 +43,67 @@ from pipemanager.imgstruct import NDTiffGrid
 
 # Frames are acquired every 5 seconds.
 _FRAME_INTERVAL_S = 5.0
+
+
+def _load_link_expansion(data_dir: str) -> dict[int, list[int]]:
+    """Build a mapping from canonical track_id to all original track_ids in its group.
+
+    Reads tracklet_links.json and replicates the union-find used by
+    apply_tracklet_links.py (from_id is always the canonical root).  Returns a
+    dict that maps every canonical ID to a sorted list of all IDs merged into
+    it (including itself).  Track IDs that were never linked appear only if
+    they are looked up explicitly; they are not pre-populated.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+
+    Returns
+    -------
+    dict[int, list[int]]
+        canonical_id → sorted list of all constituent original track_ids.
+    """
+    p = path_tracklet_links(data_dir)
+    if not p.exists():
+        return {}
+
+    with open(p) as fh:
+        data = json.load(fh)
+    links: list[tuple[int, int]] = [
+        (int(lnk['from_id']), int(lnk['to_id']))
+        for lnk in data.get('links', [])
+    ]
+
+    # Union-find: from_id is always the canonical root.
+    parent: dict[int, int] = {}
+
+    def _ensure(x: int) -> None:
+        if x not in parent:
+            parent[x] = x
+
+    def _find(x: int) -> int:
+        _ensure(x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra  # keep a's root canonical
+
+    for from_id, to_id in links:
+        _union(from_id, to_id)
+
+    # Build inverse: canonical → {all members}.
+    groups: dict[int, set[int]] = {}
+    for tid in parent:
+        root = _find(tid)
+        groups.setdefault(root, set()).add(tid)
+
+    return {root: sorted(members) for root, members in groups.items()}
 
 
 def _load_worm_index(data_dir: str) -> list[dict]:
@@ -63,7 +126,7 @@ def _load_worm_index(data_dir: str) -> list[dict]:
         return list(csv.DictReader(fh))
 
 
-def _load_worm_tracks(data_dir: str) -> dict[int, list[dict]]:
+def _load_worm_tracks(data_dir: str) -> tuple[dict[int, list[dict]], dict[int, list[int]]]:
     """Load worm_tracks.csv grouped by worm_id.
 
     Parameters
@@ -73,20 +136,27 @@ def _load_worm_tracks(data_dir: str) -> dict[int, list[dict]]:
 
     Returns
     -------
-    dict[int, list[dict]]
-        Maps worm_id → list of row dicts sorted by frame_idx.
+    tuple[dict[int, list[dict]], dict[int, list[int]]]
+        - Maps worm_id → list of row dicts sorted by frame_idx.
+        - Maps worm_id → sorted list of unique track_ids.
     """
     p = path_worm_tracks(data_dir)
     if not p.exists():
         raise FileNotFoundError(f"worm_tracks.csv not found: {p}")
     grouped: dict[int, list[dict]] = {}
+    track_ids: dict[int, set[int]] = {}
     with open(p, newline='') as fh:
         for row in csv.DictReader(fh):
             wid = int(row['worm_id'])
             grouped.setdefault(wid, []).append(row)
+            if 'track_id' in row:
+                track_ids.setdefault(wid, set()).add(int(row['track_id']))
     for rows in grouped.values():
         rows.sort(key=lambda r: int(r['frame_idx']))
-    return grouped
+    sorted_tids: dict[int, list[int]] = {
+        wid: sorted(tids) for wid, tids in track_ids.items()
+    }
+    return grouped, sorted_tids
 
 
 def _duration_min(row: dict, tracks: dict[int, list[dict]]) -> Optional[float]:
@@ -123,7 +193,7 @@ def _duration_min(row: dict, tracks: dict[int, list[dict]]) -> Optional[float]:
     return (end_f - start_f) * _FRAME_INTERVAL_S / 60.0
 
 
-def _make_title(row: dict, dur: Optional[float]) -> str:
+def _make_title(row: dict, dur: Optional[float], track_ids: Optional[list[int]]) -> str:
     """Build a compact subplot title.
 
     Parameters
@@ -132,6 +202,8 @@ def _make_title(row: dict, dur: Optional[float]) -> str:
         One row from worm_index.csv.
     dur : float or None
         Duration in minutes.
+    track_ids : list[int] or None
+        All tracker track IDs aggregated into this worm; None if unavailable.
 
     Returns
     -------
@@ -148,8 +220,14 @@ def _make_title(row: dict, dur: Optional[float]) -> str:
     else:
         label = f"Worm {wid}"
 
+    if track_ids:
+        label += "\nT" + ",".join(str(t) for t in track_ids)
+    else:
+        tid = int(row['primary_track_id'])
+        label += f"\nT{tid}" if tid >= 0 else "\nT—"
+
     if dur is not None:
-        label += f"\n{dur:.1f} min"
+        label += f"  {dur:.1f} min"
     return label
 
 
@@ -162,7 +240,8 @@ def validate_worm_tracks(data_dir: str) -> None:
         Root data directory.
     """
     index_rows = _load_worm_index(data_dir)
-    tracks = _load_worm_tracks(data_dir)
+    tracks, worm_track_ids = _load_worm_tracks(data_dir)
+    link_expansion = _load_link_expansion(data_dir)
 
     grid = NDTiffGrid(path_bf_pointer(data_dir))
     img_h, img_w = grid.array_shape()
@@ -196,7 +275,14 @@ def validate_worm_tracks(data_dir: str) -> None:
         wid = int(row['worm_id'])
         wrows = tracks.get(wid, [])
         dur = _duration_min(row, tracks)
-        title = _make_title(row, dur)
+        # Expand each canonical track_id to all original IDs that were linked into it.
+        canonical_tids = worm_track_ids.get(wid) or []
+        all_tids: list[int] = sorted({
+            orig
+            for ctid in canonical_tids
+            for orig in link_expansion.get(ctid, [ctid])
+        }) or None
+        title = _make_title(row, dur, all_tids)
 
         if wrows:
             frames = np.array([int(r['frame_idx']) for r in wrows], dtype=float)

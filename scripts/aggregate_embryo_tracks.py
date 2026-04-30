@@ -67,7 +67,7 @@ _WORM_INDEX_FIELDS = [
 ]
 
 _WORM_TRACKS_FIELDS = [
-    'worm_id', 'frame_idx', 'timestamp', 'cx', 'cy', 'speed', 'occluded',
+    'worm_id', 'track_id', 'frame_idx', 'timestamp', 'cx', 'cy', 'speed', 'occluded',
 ]
 
 
@@ -665,6 +665,7 @@ def _write_worm_tracks(
                 continue
             included_rows.append({
                 'worm_id':   track_to_worm[tid],
+                'track_id':  tid,
                 'frame_idx': row['frame_idx'],
                 'timestamp': row['timestamp'],
                 'cx':        row['cx'],

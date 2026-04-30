@@ -928,7 +928,7 @@ def main() -> None:
         cv2.imshow("add_detections", canvas)
         state.needs_redraw = False
 
-        key = cv2.waitKey(30) & 0xFF
+        key = cv2.waitKey(10) & 0xFF
 
         if state.needs_redraw:
             continue
