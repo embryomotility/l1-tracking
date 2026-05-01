@@ -43,7 +43,13 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tracking import path_larval_rois, path_larval_masks, path_larval_labels, path_bf_pointer
-from tracking.aux import path_trajectories_linked, path_tracklet_links, path_tracklet_swaps
+from tracking.aux import (
+    path_trajectories_linked,
+    path_tracklet_links,
+    path_tracklet_swaps,
+    path_worm_index,
+    path_worm_tracks,
+)
 from tracking.detection import decode_masks, tighten_boxes
 from pipemanager.imgstruct import NDTiffGrid
 
@@ -83,9 +89,11 @@ KEY_SWAP_MODE     = ord("x")
 KEY_CLEAR_SEL     = ord("c")
 KEY_UNDO          = ord("u")
 KEY_SAVE          = ord("s")
+KEY_TOGGLE_EMBRYOS = ord("e")
+KEY_TOGGLE_WORMS   = ord("w")
 
 KEYMAP_LABEL = (
-    "j/k: prev/next  J/K: -/+100  [/]: track start/end  r: ROIs  t: tracks  "
+    "j/k: prev/next  J/K: -/+100  [/]: track start/end  r: ROIs  t: tracks  e: embryos  w: worms  "
     "l: link  x: swap  c: clear sel  u: undo  s: save  q: quit"
 )
 
@@ -101,6 +109,8 @@ _COLOR_LINK_LINE  = (255, 220, 0)     # cyan-yellow dashed line between linked e
 _COLOR_LINK_MODE  = (0, 200, 255)     # info-panel highlight when link mode is active
 _COLOR_SWAP_MODE  = (0, 140, 255)     # orange — info-panel highlight when swap mode is active
 _COLOR_SWAP_RING  = (0, 140, 255)     # orange ring around tracks at their swap frame
+_COLOR_EMBRYO     = (255, 255, 0)     # cyan cross + label for embryo positions
+_COLOR_WORM       = (180, 255, 180)   # light green worm ID label
 
 
 # ---------------------------------------------------------------------------
@@ -342,6 +352,8 @@ def _draw_tracks_with_links(
     scale: float,
     state: LinkState,
     trail_len: int = _TRAIL_LEN,
+    worm_id_map: Optional[dict] = None,
+    show_worms: bool = False,
 ) -> np.ndarray:
     """Draw track trails, selection ring, and link lines on *bgr*.
 
@@ -361,6 +373,10 @@ def _draw_tracks_with_links(
         Current viewer state (selected_id, links).
     trail_len : int
         Number of past frames to include in polyline trail.
+    worm_id_map : dict or None
+        Maps track_id → worm_id; drawn as a secondary label when show_worms is True.
+    show_worms : bool
+        Whether to draw worm ID labels.
 
     Returns
     -------
@@ -395,6 +411,12 @@ def _draw_tracks_with_links(
             cv2.circle(out, (cx_d, cy_d), 5, color, -1, lineType=cv2.LINE_AA)
         cv2.putText(out, str(tid), (cx_d + 7, cy_d - 4),
                     FONT, FONT_SCALE, color, FONT_THICKNESS, cv2.LINE_AA)
+
+        if show_worms and worm_id_map is not None:
+            wid = worm_id_map.get(tid)
+            if wid is not None:
+                cv2.putText(out, f"W{wid}", (cx_d + 7, cy_d + 10),
+                            FONT, FONT_SCALE, _COLOR_WORM, FONT_THICKNESS, cv2.LINE_AA)
 
         # Highlight selected track with a white ring.
         if tid == state.selected_id:
@@ -454,6 +476,91 @@ def _draw_dashed_line(
         cv2.line(img, (x0, y0), (x1, y1), color, thickness, lineType=cv2.LINE_AA)
 
 
+def _load_embryo_data(data_dir: str) -> list[tuple[int, float, float]]:
+    """Load embryo positions and IDs from worm_index.csv.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+
+    Returns
+    -------
+    list of (embryo_id, embryo_cx, embryo_cy)
+        Only rows with a valid (non-negative) embryo_id are included.
+        Returns an empty list if worm_index.csv does not exist.
+    """
+    p = path_worm_index(data_dir)
+    if not p.exists():
+        return []
+    result: list[tuple[int, float, float]] = []
+    with open(p, newline='') as fh:
+        for row in csv.DictReader(fh):
+            eid = int(row['embryo_id'])
+            if eid >= 0:
+                result.append((eid, float(row['embryo_cx']), float(row['embryo_cy'])))
+    return result
+
+
+def _load_worm_id_map(data_dir: str) -> dict[int, int]:
+    """Build a track_id → worm_id mapping from worm_tracks.csv.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root data directory.
+
+    Returns
+    -------
+    dict[int, int]
+        Maps each tracker track_id to its assigned worm_id.
+        Returns an empty dict if worm_tracks.csv does not exist.
+    """
+    p = path_worm_tracks(data_dir)
+    if not p.exists():
+        return {}
+    mapping: dict[int, int] = {}
+    with open(p, newline='') as fh:
+        for row in csv.DictReader(fh):
+            mapping[int(row['track_id'])] = int(row['worm_id'])
+    return mapping
+
+
+def _draw_embryo_overlay(
+    bgr: np.ndarray,
+    embryos: list[tuple[int, float, float]],
+    scale: float,
+) -> np.ndarray:
+    """Draw embryo ID crosshairs on *bgr*.
+
+    Parameters
+    ----------
+    bgr : np.ndarray
+        BGR display image (already scaled).
+    embryos : list of (embryo_id, embryo_cx, embryo_cy)
+        Embryo records loaded from worm_index.csv.
+    scale : float
+        Coordinate conversion factor (display / full-res).
+
+    Returns
+    -------
+    np.ndarray
+        BGR image with embryo markers drawn.
+    """
+    out = bgr.copy()
+    arm = 8
+    for eid, ecx, ecy in embryos:
+        cx_d = int(ecx * scale)
+        cy_d = int(ecy * scale)
+        cv2.line(out, (cx_d - arm, cy_d), (cx_d + arm, cy_d),
+                 _COLOR_EMBRYO, 1, lineType=cv2.LINE_AA)
+        cv2.line(out, (cx_d, cy_d - arm), (cx_d, cy_d + arm),
+                 _COLOR_EMBRYO, 1, lineType=cv2.LINE_AA)
+        cv2.putText(out, f"E{eid}", (cx_d + arm + 2, cy_d - 4),
+                    FONT, FONT_SCALE, _COLOR_EMBRYO, FONT_THICKNESS, cv2.LINE_AA)
+    return out
+
+
 def _make_info_panel(
     width: int,
     frame_idx: int,
@@ -463,6 +570,10 @@ def _make_info_panel(
     n_dets: Optional[int],
     show_tracks: bool,
     n_tracks: Optional[int],
+    show_embryos: bool,
+    n_embryos: int,
+    show_worms: bool,
+    n_worms: int,
     state: LinkState,
 ) -> np.ndarray:
     """Build the top status panel including link/selection state.
@@ -485,6 +596,14 @@ def _make_info_panel(
         Track overlay active.
     n_tracks : int or None
         Active track count for this frame.
+    show_embryos : bool
+        Embryo overlay active.
+    n_embryos : int
+        Total number of embryos loaded.
+    show_worms : bool
+        Worm ID label overlay active.
+    n_worms : int
+        Total number of worm-id mappings loaded.
     state : LinkState
         Current viewer state.
 
@@ -503,7 +622,9 @@ def _make_info_panel(
     trk_tag = f"Tracks: {'ON' if show_tracks else 'OFF'}"
     if n_tracks is not None:
         trk_tag += f" ({n_tracks})"
-    line2 = f"{roi_tag}  |  {trk_tag}"
+    emb_tag = f"Embryos: {'ON' if show_embryos else 'OFF'} ({n_embryos})"
+    wrm_tag = f"Worms: {'ON' if show_worms else 'OFF'} ({n_worms})"
+    line2 = f"{roi_tag}  |  {trk_tag}  |  {emb_tag}  |  {wrm_tag}"
 
     if state.swap_mode:
         mode_str   = "SWAP"
@@ -633,6 +754,10 @@ def _render(
     by_frame: dict,
     by_track: dict,
     state: LinkState,
+    embryos: list,
+    show_embryos: bool,
+    worm_id_map: dict,
+    show_worms: bool,
 ) -> np.ndarray:
     """Compose the full display canvas.
 
@@ -658,6 +783,14 @@ def _render(
         Trajectory lookups.
     state : LinkState
         Current viewer state.
+    embryos : list of (embryo_id, embryo_cx, embryo_cy)
+        Embryo records from worm_index.csv.
+    show_embryos : bool
+        Whether to draw embryo position markers.
+    worm_id_map : dict
+        Maps track_id → worm_id from worm_tracks.csv.
+    show_worms : bool
+        Whether to draw worm ID labels on tracks.
 
     Returns
     -------
@@ -678,8 +811,12 @@ def _render(
 
     if show_tracks:
         img_panel = _draw_tracks_with_links(
-            img_panel, frame_idx, by_frame, by_track, scale, state
+            img_panel, frame_idx, by_frame, by_track, scale, state,
+            worm_id_map=worm_id_map, show_worms=show_worms,
         )
+
+    if show_embryos and embryos:
+        img_panel = _draw_embryo_overlay(img_panel, embryos, scale)
 
     disp_w = img_panel.shape[1]
     n_dets   = len(boxes) if boxes is not None else None
@@ -687,7 +824,9 @@ def _render(
 
     info_panel   = _make_info_panel(disp_w + _SIDE_PANEL_W,
                                     frame_idx, n_frames, img_shape,
-                                    show_rois, n_dets, show_tracks, n_tracks, state)
+                                    show_rois, n_dets, show_tracks, n_tracks,
+                                    show_embryos, len(embryos),
+                                    show_worms, len(worm_id_map), state)
     keymap_panel = _make_keymap_panel(disp_w + _SIDE_PANEL_W)
     side_panel   = _make_side_panel(img_panel.shape[0], state.links, state.swaps)
 
@@ -754,9 +893,25 @@ def main() -> None:
     if existing_swaps:
         print(f"  Loaded {len(existing_swaps)} existing swaps")
 
+    print("  Loading embryo positions from worm_index.csv ...")
+    embryos = _load_embryo_data(data_dir)
+    if embryos:
+        print(f"  Loaded {len(embryos)} embryo positions")
+    else:
+        print("  No embryo positions found (worm_index.csv absent or not yet run)")
+
+    print("  Loading worm ID map from worm_tracks.csv ...")
+    worm_id_map = _load_worm_id_map(data_dir)
+    if worm_id_map:
+        print(f"  Loaded worm IDs for {len(worm_id_map)} tracks")
+    else:
+        print("  No worm ID map found (worm_tracks.csv absent or not yet run)")
+
     frame_idx               = 0
     show_rois               = True
     show_tracks             = True
+    show_embryos            = True
+    show_worms              = True
     shift_held              = False
     boxes, masks, labels    = _load_detections(frame_idx, data_dir)
 
@@ -773,6 +928,8 @@ def main() -> None:
                 reader.get_frame(frame_idx), scale, frame_idx, n_frames,
                 img_shape, show_rois, boxes, masks, labels,
                 show_tracks, by_frame, by_track, state,
+                embryos, show_embryos,
+                worm_id_map, show_worms,
             )
             cv2.imshow("link_tracklets", canvas)
             state.needs_redraw = False
@@ -809,6 +966,12 @@ def main() -> None:
 
         elif key == KEY_TOGGLE_TRACKS:
             show_tracks = not show_tracks
+
+        elif key == KEY_TOGGLE_EMBRYOS:
+            show_embryos = not show_embryos
+
+        elif key == KEY_TOGGLE_WORMS:
+            show_worms = not show_worms
 
         elif key == KEY_NEXT_FRAME:
             frame_idx = min(frame_idx + 1, n_frames - 1)
