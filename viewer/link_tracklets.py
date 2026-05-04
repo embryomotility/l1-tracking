@@ -38,6 +38,9 @@ from pathlib import Path
 from typing import Optional
 
 import cv2
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -89,12 +92,14 @@ KEY_SWAP_MODE     = ord("x")
 KEY_CLEAR_SEL     = ord("c")
 KEY_UNDO          = ord("u")
 KEY_SAVE          = ord("s")
-KEY_TOGGLE_EMBRYOS = ord("e")
-KEY_TOGGLE_WORMS   = ord("w")
+KEY_TOGGLE_EMBRYOS    = ord("e")
+KEY_TOGGLE_WORMS      = ord("w")
+KEY_PAIR_MODE         = ord("p")
+KEY_VIEW_TRAJECTORY   = ord("v")
 
 KEYMAP_LABEL = (
     "j/k: prev/next  J/K: -/+100  [/]: track start/end  r: ROIs  t: tracks  e: embryos  w: worms  "
-    "l: link  x: swap  c: clear sel  u: undo  s: save  q: quit"
+    "l: link  x: swap  p: pair worm  v: view traj  c: clear sel  u: undo  s: save  q: quit"
 )
 
 # Pixel radius within which a click is snapped to the nearest track centroid.
@@ -111,6 +116,8 @@ _COLOR_SWAP_MODE  = (0, 140, 255)     # orange — info-panel highlight when swa
 _COLOR_SWAP_RING  = (0, 140, 255)     # orange ring around tracks at their swap frame
 _COLOR_EMBRYO     = (255, 255, 0)     # cyan cross + label for embryo positions
 _COLOR_WORM       = (180, 255, 180)   # light green worm ID label
+_COLOR_PAIR_MODE  = (255, 0, 200)     # magenta — info-panel highlight when pair mode is active
+_COLOR_PAIR_FIRST = (255, 255, 255)   # white ring (larger) for the first pick in pair mode
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +133,8 @@ class LinkState:
     dirty: bool = False
     link_mode: bool = False
     swap_mode: bool = False
+    pair_mode: bool = False
+    pair_first: Optional[tuple] = None          # (frame_idx, track_id, cx, cy)
     needs_redraw: bool = False
 
 
@@ -267,6 +276,48 @@ def _save_swaps(data_dir: str, swaps: list[tuple[int, int, int]]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Pair resolution
+# ---------------------------------------------------------------------------
+
+def _resolve_pair(
+    state: LinkState,
+    first: tuple,
+    second: tuple,
+    by_track: dict,
+) -> None:
+    """Determine and record the minimal link or swap to join two worm picks.
+
+    Parameters
+    ----------
+    state : LinkState
+        Viewer state where links/swaps are recorded.
+    first : tuple of (frame_idx, track_id, cx, cy)
+        First worm pick.
+    second : tuple of (frame_idx, track_id, cx, cy)
+        Second worm pick.
+    by_track : dict
+        Per-track trajectory lookup (track_id → sorted list of (frame_idx, cx, cy)).
+    """
+    f1, tid1, _, _ = first
+    f2, tid2, _, _ = second
+
+    # Ensure f1 <= f2.
+    if f1 > f2:
+        f1, tid1, f2, tid2 = f2, tid2, f1, tid1
+
+    if tid1 == tid2:
+        print(f"Pair: both clicks on track {tid1} — no action needed")
+        return
+
+    # Always create a link in click-order: the user is saying "these two detections
+    # are the same worm at different timepoints."  Swap mode (x) exists for the
+    # separate case of correcting tracker identity confusion between worms.
+    state.links.append((tid1, tid2))
+    state.dirty = True
+    print(f"Pair → link tracks {tid1} → {tid2}")
+
+
+# ---------------------------------------------------------------------------
 # Mouse callback
 # ---------------------------------------------------------------------------
 
@@ -320,6 +371,25 @@ def _make_mouse_cb(
         snap_radius = _SNAP_RADIUS_PX / scale
         if best_dist > snap_radius:
             return  # click not close enough to any track
+
+        # Pair mode: two clicks identify the same worm across frames.
+        if state.pair_mode:
+            best_cx = best_cy = 0.0
+            for tid, cx, cy, _ in entries:
+                if tid == best_tid:
+                    best_cx, best_cy = cx, cy
+                    break
+            if state.pair_first is None:
+                state.pair_first = (frame_idx, best_tid, best_cx, best_cy)
+                state.selected_id = best_tid
+                print(f"Pair: first pick — track {best_tid} at frame {frame_idx}")
+            else:
+                second = (frame_idx, best_tid, best_cx, best_cy)
+                _resolve_pair(state, state.pair_first, second, param['by_track'])
+                state.pair_first  = None
+                state.selected_id = None
+            state.needs_redraw = True
+            return
 
         if state.selected_id is None:
             state.selected_id = best_tid
@@ -418,9 +488,11 @@ def _draw_tracks_with_links(
                 cv2.putText(out, f"W{wid}", (cx_d + 7, cy_d + 10),
                             FONT, FONT_SCALE, _COLOR_WORM, FONT_THICKNESS, cv2.LINE_AA)
 
-        # Highlight selected track with a white ring.
+        # Highlight selected track with a white ring (larger in pair mode first pick).
         if tid == state.selected_id:
-            cv2.circle(out, (cx_d, cy_d), 10, _COLOR_SELECTED, 2, lineType=cv2.LINE_AA)
+            ring_r = 14 if (state.pair_mode and state.pair_first is not None
+                            and state.pair_first[1] == tid) else 10
+            cv2.circle(out, (cx_d, cy_d), ring_r, _COLOR_SELECTED, 2, lineType=cv2.LINE_AA)
 
         # Orange ring for tracks involved in a swap at this frame.
         if tid in swap_ids_here:
@@ -632,12 +704,19 @@ def _make_info_panel(
     elif state.link_mode:
         mode_str   = "LINK"
         mode_color = _COLOR_LINK_MODE
+    elif state.pair_mode:
+        mode_str   = "PAIR"
+        mode_color = _COLOR_PAIR_MODE
     else:
         mode_str   = "NAV"
         mode_color = COLOR_TEXT
     sel_str = str(state.selected_id) if state.selected_id is not None else "none"
+    pair_str = ""
+    if state.pair_mode and state.pair_first is not None:
+        pf, pt, _, _ = state.pair_first
+        pair_str = f"  |  First pick: track {pt} @ frame {pf}"
     line3 = (f"Links: {len(state.links)}  |  Swaps: {len(state.swaps)}  |  "
-             f"Selected: {sel_str}  |  Mode: {mode_str}")
+             f"Selected: {sel_str}  |  Mode: {mode_str}{pair_str}")
 
     cv2.putText(panel, line1, (8, 14), FONT, FONT_SCALE, COLOR_TEXT,
                 FONT_THICKNESS, cv2.LINE_AA)
@@ -835,6 +914,142 @@ def _render(
 
 
 # ---------------------------------------------------------------------------
+# Trajectory preview
+# ---------------------------------------------------------------------------
+
+def _build_merged_trajectory(
+    root_tid: int,
+    by_track: dict,
+    links: list[tuple[int, int]],
+    swaps: list[tuple[int, int, int]],
+) -> list[tuple[int, int, float, float]]:
+    """Collect detections for the link chain containing *root_tid*.
+
+    Only follows explicit links (tracklet merges added via pair or link mode).
+    Swaps are identity corrections between separate worms and are intentionally
+    excluded so the preview never crosses worm boundaries.
+
+    Parameters
+    ----------
+    root_tid : int
+        Any track in the link chain to preview.
+    by_track : dict
+        Per-track trajectory lookup (track_id → sorted list of (frame_idx, cx, cy)).
+    links : list of (from_id, to_id)
+        Confirmed tracklet links.
+    swaps : list of (frame_idx, track_a, track_b)
+        Unused — kept for a consistent call signature.
+
+    Returns
+    -------
+    list of (frame_idx, track_id, cx, cy)
+        All detections in the link chain, sorted by frame.
+    """
+    fwd: dict[int, int] = {a: b for a, b in links}
+    bwd: dict[int, int] = {b: a for a, b in links}
+
+    # Walk backward through links to the head of the chain.
+    head = root_tid
+    seen_h: set[int] = {head}
+    while head in bwd and bwd[head] not in seen_h:
+        head = bwd[head]
+        seen_h.add(head)
+
+    # Walk the full chain forward from head.
+    chain: list[int] = []
+    cur: Optional[int] = head
+    seen_c: set[int] = set()
+    while cur is not None and cur not in seen_c:
+        chain.append(cur)
+        seen_c.add(cur)
+        cur = fwd.get(cur)
+
+    rows: list[tuple[int, int, float, float]] = []
+    for tid in chain:
+        for f, cx, cy in by_track.get(tid, []):
+            rows.append((f, tid, cx, cy))
+
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
+def _show_trajectory_plot(
+    root_tid: int,
+    by_track: dict,
+    links: list[tuple[int, int]],
+    swaps: list[tuple[int, int, int]],
+    img_shape: tuple[int, int],
+) -> None:
+    """Pop up a matplotlib figure showing the merged trajectory of *root_tid*.
+
+    Parameters
+    ----------
+    root_tid : int
+        Track ID whose merged trajectory to display.
+    by_track : dict
+        Per-track trajectory lookup.
+    links : list of (from_id, to_id)
+        Current links.
+    swaps : list of (frame_idx, track_a, track_b)
+        Current swaps.
+    img_shape : tuple of (H, W)
+        Full-resolution image dimensions (used to set axis limits).
+    """
+    rows = _build_merged_trajectory(root_tid, by_track, links, swaps)
+    if not rows:
+        print(f"No trajectory data for track {root_tid}")
+        return
+
+    frames = [r[0] for r in rows]
+    xs     = [r[2] for r in rows]
+    ys     = [r[3] for r in rows]
+    tids   = [r[1] for r in rows]
+
+    unique_tids = sorted(set(tids))
+    cmap_t      = plt.cm.get_cmap("tab10", len(unique_tids))
+    tid_color   = {t: cmap_t(i) for i, t in enumerate(unique_tids)}
+
+    img_h, img_w = img_shape
+    fig, (ax_xy, ax_t) = plt.subplots(1, 2, figsize=(12, 5))
+    fig.suptitle(f"Merged trajectory — root track {root_tid}", fontsize=11)
+
+    # Spatial path: scatter coloured by time; line drawn per track segment only
+    # so tracks from different worms don't get connected across space.
+    sc = ax_xy.scatter(xs, ys, c=frames, cmap="plasma", s=6, zorder=2)
+    for t in unique_tids:
+        seg_pts = [(xs[i], ys[i]) for i in range(len(tids)) if tids[i] == t]
+        if len(seg_pts) >= 2:
+            sx, sy = zip(*seg_pts)
+            ax_xy.plot(sx, sy, lw=0.5, color="gray", zorder=1)
+    ax_xy.set_xlim(0, img_w)
+    ax_xy.set_ylim(img_h, 0)   # image y-axis is inverted
+    ax_xy.set_xlabel("x (px)")
+    ax_xy.set_ylabel("y (px)")
+    ax_xy.set_title("Spatial path (colour = time)")
+    plt.colorbar(sc, ax=ax_xy, label="frame")
+
+    # x and y vs frame, segments coloured by track_id.
+    for t in unique_tids:
+        mask = [i for i, tid in enumerate(tids) if tid == t]
+        ax_t.scatter([frames[i] for i in mask], [xs[i] for i in mask],
+                     s=4, color=tid_color[t], label=f"tid {t}", zorder=2)
+    ax_t.set_xlabel("frame")
+    ax_t.set_ylabel("x (px)")
+    ax_t.set_title("x-position vs frame (colour = track_id)")
+    ax_t.legend(fontsize=7, markerscale=2)
+
+    plt.tight_layout()
+    fig.canvas.draw()
+    buf = np.frombuffer(fig.canvas.buffer_rgba(), dtype=np.uint8)
+    buf = buf.reshape(fig.canvas.get_width_height()[::-1] + (4,))
+    bgr = cv2.cvtColor(buf, cv2.COLOR_RGBA2BGR)
+    cv2.imshow("Trajectory Preview", bgr)
+    plt.close(fig)
+    print(f"Trajectory preview: {len(rows)} detections across {len(unique_tids)} tracklet(s), "
+          f"frames {frames[0]}–{frames[-1]}")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -915,8 +1130,8 @@ def main() -> None:
     shift_held              = False
     boxes, masks, labels    = _load_detections(frame_idx, data_dir)
 
-    # Mutable container for the current frame index passed to mouse callback.
-    frame_ref: dict = {'frame_idx': frame_idx}
+    # Mutable container for the current frame index and by_track passed to mouse callback.
+    frame_ref: dict = {'frame_idx': frame_idx, 'by_track': by_track}
 
     cv2.namedWindow("link_tracklets", cv2.WINDOW_AUTOSIZE)
     cb = _make_mouse_cb(state, by_frame, scale, INFO_PANEL_HEIGHT)
@@ -961,6 +1176,15 @@ def main() -> None:
             state.dirty = False
             print(f"Saved {len(state.links)} links and {len(state.swaps)} swaps")
 
+        elif key == KEY_VIEW_TRAJECTORY:
+            if state.selected_id is not None:
+                _show_trajectory_plot(
+                    state.selected_id, by_track,
+                    state.links, state.swaps, img_shape,
+                )
+            else:
+                print("Select a track first (click on it), then press v")
+
         elif key == KEY_TOGGLE_ROIS:
             show_rois = not show_rois
 
@@ -1002,20 +1226,38 @@ def main() -> None:
         elif key == KEY_LINK_MODE:
             state.link_mode = not state.link_mode
             state.swap_mode = False
+            state.pair_mode = False
+            state.pair_first = None
             state.selected_id = None
 
         elif key == KEY_SWAP_MODE:
             state.swap_mode = not state.swap_mode
             state.link_mode = False
+            state.pair_mode = False
+            state.pair_first = None
+            state.selected_id = None
+
+        elif key == KEY_PAIR_MODE:
+            state.pair_mode = not state.pair_mode
+            state.link_mode = False
+            state.swap_mode = False
+            state.pair_first = None
             state.selected_id = None
 
         elif key == KEY_CLEAR_SEL:
             state.selected_id = None
             state.link_mode = False
             state.swap_mode = False
+            state.pair_mode = False
+            state.pair_first = None
 
         elif key == KEY_UNDO:
-            if state.swap_mode and state.swaps:
+            if state.pair_mode and state.pair_first is not None:
+                # Cancel pending first pick without undoing a committed action.
+                state.pair_first = None
+                state.selected_id = None
+                print("Pair: cancelled first pick")
+            elif state.swap_mode and state.swaps:
                 removed = state.swaps.pop()
                 state.dirty = True
                 print(f"Undid swap {removed[1]} <-> {removed[2]} at frame {removed[0]}")
