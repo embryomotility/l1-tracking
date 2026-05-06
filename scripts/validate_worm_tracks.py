@@ -37,6 +37,7 @@ from tracking.aux import (
     path_tracklet_links,
     path_worm_index,
     path_worm_tracks,
+    path_worm_tracks_assigned_csv,
     path_validation_worm_tracks,
 )
 from pipemanager.imgstruct import NDTiffGrid
@@ -127,7 +128,11 @@ def _load_worm_index(data_dir: str) -> list[dict]:
 
 
 def _load_worm_tracks(data_dir: str) -> tuple[dict[int, list[dict]], dict[int, list[int]]]:
-    """Load worm_tracks.csv grouped by worm_id.
+    """Load manually-assigned worm tracks, falling back to the auto-generated CSV.
+
+    Prefers ``worm_tracks_assigned.csv`` (output of the viewer) over
+    ``worm_tracks.csv`` (output of aggregate_embryo_tracks) so the validation
+    reflects the curator's manual assignments.
 
     Parameters
     ----------
@@ -140,9 +145,11 @@ def _load_worm_tracks(data_dir: str) -> tuple[dict[int, list[dict]], dict[int, l
         - Maps worm_id → list of row dicts sorted by frame_idx.
         - Maps worm_id → sorted list of unique track_ids.
     """
-    p = path_worm_tracks(data_dir)
+    assigned = path_worm_tracks_assigned_csv(data_dir)
+    p = assigned if assigned.exists() else path_worm_tracks(data_dir)
     if not p.exists():
-        raise FileNotFoundError(f"worm_tracks.csv not found: {p}")
+        raise FileNotFoundError(f"Neither worm_tracks_assigned.csv nor worm_tracks.csv found in {data_dir}")
+    print(f"  Loading trajectories from {p.name}")
     grouped: dict[int, list[dict]] = {}
     track_ids: dict[int, set[int]] = {}
     with open(p, newline='') as fh:
