@@ -53,6 +53,7 @@ from tracking.aux import (
     path_worm_index,
     path_worm_tracks,
 )
+from tracking.chain import build_merged_trajectory
 from tracking.detection import decode_masks, tighten_boxes
 from pipemanager.imgstruct import NDTiffGrid
 
@@ -923,54 +924,25 @@ def _build_merged_trajectory(
     links: list[tuple[int, int]],
     swaps: list[tuple[int, int, int]],
 ) -> list[tuple[int, int, float, float]]:
-    """Collect detections for the link chain containing *root_tid*.
-
-    Only follows explicit links (tracklet merges added via pair or link mode).
-    Swaps are identity corrections between separate worms and are intentionally
-    excluded so the preview never crosses worm boundaries.
+    """Wrapper around :func:`tracking.chain.build_merged_trajectory`.
 
     Parameters
     ----------
     root_tid : int
-        Any track in the link chain to preview.
+        Any track in the worm chain to preview.
     by_track : dict
-        Per-track trajectory lookup (track_id → sorted list of (frame_idx, cx, cy)).
+        Per-track trajectory lookup.
     links : list of (from_id, to_id)
         Confirmed tracklet links.
     swaps : list of (frame_idx, track_a, track_b)
-        Unused — kept for a consistent call signature.
+        Confirmed track-swap events.
 
     Returns
     -------
     list of (frame_idx, track_id, cx, cy)
-        All detections in the link chain, sorted by frame.
+        All detections in the worm chain, sorted by frame.
     """
-    fwd: dict[int, int] = {a: b for a, b in links}
-    bwd: dict[int, int] = {b: a for a, b in links}
-
-    # Walk backward through links to the head of the chain.
-    head = root_tid
-    seen_h: set[int] = {head}
-    while head in bwd and bwd[head] not in seen_h:
-        head = bwd[head]
-        seen_h.add(head)
-
-    # Walk the full chain forward from head.
-    chain: list[int] = []
-    cur: Optional[int] = head
-    seen_c: set[int] = set()
-    while cur is not None and cur not in seen_c:
-        chain.append(cur)
-        seen_c.add(cur)
-        cur = fwd.get(cur)
-
-    rows: list[tuple[int, int, float, float]] = []
-    for tid in chain:
-        for f, cx, cy in by_track.get(tid, []):
-            rows.append((f, tid, cx, cy))
-
-    rows.sort(key=lambda r: r[0])
-    return rows
+    return build_merged_trajectory(root_tid, by_track, links, swaps)
 
 
 def _show_trajectory_plot(

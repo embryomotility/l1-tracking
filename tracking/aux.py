@@ -228,6 +228,34 @@ def path_worm_tracks(dataset_dir: Path) -> Path:
     return fout
 
 
+def path_worm_tracks_npy(dataset_dir: Path) -> Path:
+    """Return the path to the dense worm-track array (shape W×T×3, float32)."""
+    fout = Path(dataset_dir) / 'processing' / 'worm_tracks.npy'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
+def path_worm_tracks_ids(dataset_dir: Path) -> Path:
+    """Return the path to the worm-id index for worm_tracks.npy (one worm_id per row)."""
+    fout = Path(dataset_dir) / 'processing' / 'worm_tracks_ids.npy'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
+def path_worm_tracks_assigned_csv(dataset_dir: Path) -> Path:
+    """Return the path to the human-readable companion CSV for worm_tracks.npy."""
+    fout = Path(dataset_dir) / 'processing' / 'worm_tracks_assigned.csv'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
+def path_deleted_worms(dataset_dir: Path) -> Path:
+    """Return the path to the deleted-worm-ids JSON (worm_ids excluded from tracking)."""
+    fout = Path(dataset_dir) / 'processing' / 'deleted_worms.json'
+    fout.parent.mkdir(parents=True, exist_ok=True)
+    return fout
+
+
 def path_skeletons_csv(dataset_dir: Path) -> Path:
     """Return the path to the per-frame skeleton-points CSV."""
     fout = Path(dataset_dir) / 'processing' / 'skeletons.csv'

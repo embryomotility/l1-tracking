@@ -48,6 +48,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 
 from tracking import path_embryo_hatch_frames, path_bf_pointer, path_embryo_rois_fixed
+
+# Tracks whose first frame is below this threshold hatched before imaging
+# started and must never be associated with an embryo.
+_EARLY_HATCH_FRAMES = 10
 from tracking.aux import (
     path_trajectories_linked,
     path_metrics_linked,
@@ -300,19 +304,60 @@ def _dist(ax: float, ay: float, bx: float, by: float) -> float:
     return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
 
+def _has_retreat_successor(
+    t: TrackInfo,
+    candidates: list,
+    ecx: float,
+    ecy: float,
+    retreat_radius: float,
+) -> bool:
+    """Return True if a longer, closer successor track exists after *t* ends.
+
+    A "retreat successor" is a track that:
+    - starts after *t* ends (worm retreated into egg and re-emerged),
+    - has more frames than *t* (it is the more persistent hatchling), and
+    - starts within *retreat_radius* of the embryo centroid.
+
+    Parameters
+    ----------
+    t : TrackInfo
+        Candidate track to test.
+    candidates : list[TrackInfo]
+        All candidate tracks for this embryo.
+    ecx, ecy : float
+        Embryo centroid.
+    retreat_radius : float
+        Maximum distance from embryo for a successor to qualify.
+
+    Returns
+    -------
+    bool
+    """
+    return any(
+        s.first_frame > t.last_frame
+        and s.n_frames > t.n_frames
+        and _dist(ecx, ecy, s.first_cx, s.first_cy) <= retreat_radius
+        for s in candidates
+        if s.track_id != t.track_id
+    )
+
+
 def _match_embryos_to_tracks(
     embryos: list[dict],
     tracks: dict[int, TrackInfo],
     spurious_ids: set[int],
     match_radius: float,
-    hatch_window: int,
+    hatch_window_before: int,
+    hatch_window_after: int,
+    retreat_radius: float,
 ) -> dict[int, int]:
     """Match each embryo to its primary larval track.
 
-    For each embryo with a valid hatch frame, candidate tracks are those whose
-    first appearance falls within *hatch_window* frames of the hatch event and
-    are not in *spurious_ids*.  The nearest non-spurious candidate within
-    *match_radius* is assigned as the primary track.
+    Candidates must start within [hatch_f - hatch_window_before,
+    hatch_f + hatch_window_after], not be a pre-imaging worm, and not enter
+    from the FOV edge.  Among candidates, any track that has a longer
+    successor also close to the embryo is skipped — this handles worms that
+    briefly emerge and retreat back into the egg before the real hatch.
 
     Matching is greedy: embryos are processed in hatch-frame order and each
     track is assigned at most once.
@@ -327,8 +372,12 @@ def _match_embryos_to_tracks(
         Track IDs pre-classified as spurious (excluded from matching).
     match_radius : float
         Maximum embryo-to-track-start distance for a valid match (px).
-    hatch_window : int
-        Frames either side of hatching_at_frame to search for candidates.
+    hatch_window_before : int
+        Frames before hatching_at_frame to include as candidates.
+    hatch_window_after : int
+        Frames after hatching_at_frame to include as candidates.
+    retreat_radius : float
+        Maximum embryo distance for a successor to trigger the retreat filter.
 
     Returns
     -------
@@ -349,15 +398,26 @@ def _match_embryos_to_tracks(
             continue
 
         ecx, ecy = float(emb['cx']), float(emb['cy'])
-        lo, hi   = hatch_f - hatch_window, hatch_f + hatch_window
+        lo = hatch_f - hatch_window_before
+        hi = hatch_f + hatch_window_after
 
         candidates = [
             t for tid, t in tracks.items()
-            if tid in available and lo <= t.first_frame <= hi
+            if tid in available
+            and lo <= t.first_frame <= hi
+            and t.first_frame >= _EARLY_HATCH_FRAMES
+            and not t.fov_return
         ]
         candidates.sort(key=lambda t: _dist(ecx, ecy, t.first_cx, t.first_cy))
 
-        for t in candidates:
+        # Filter out tracks whose role as an abortive-hatch detection is
+        # betrayed by a longer successor also near the embryo.
+        preferred = [t for t in candidates
+                     if not _has_retreat_successor(t, candidates, ecx, ecy, retreat_radius)]
+        if not preferred:
+            preferred = candidates  # fallback: all candidates were filtered
+
+        for t in preferred:
             if _dist(ecx, ecy, t.first_cx, t.first_cy) <= match_radius:
                 embryo_to_track[emb['roi_id']] = t.track_id
                 available.discard(t.track_id)
@@ -372,14 +432,14 @@ def _match_by_roi_origin(
     embryo_to_track: dict[int, int],
     spurious_ids: set[int],
     embryo_rois: np.ndarray,
+    hatch_window_before: int,
+    hatch_window_after: int,
+    match_radius: float,
+    retreat_radius: float,
 ) -> dict[int, int]:
-    """Second-pass: assign unmatched embryos to non-spurious tracks that originate inside their ROI.
+    """Second-pass: assign unmatched embryos to non-spurious tracks inside their ROI.
 
-    For embryos still without a primary track after centroid/hatch-window matching,
-    any available non-spurious track whose first position falls within the embryo's
-    bounding box is a candidate.  The nearest candidate (by distance to embryo
-    centroid) is selected.  Matching remains greedy and each track is assigned at
-    most once across both passes.
+    Uses the same asymmetric temporal window and retreat-successor filter as the first pass.
 
     Parameters
     ----------
@@ -388,40 +448,57 @@ def _match_by_roi_origin(
     tracks : dict[int, TrackInfo]
         All track endpoint summaries.
     embryo_to_track : dict[int, int]
-        Existing embryo roi_id → track_id assignments (from first-pass); updated
-        in-place with newly resolved matches.
+        Existing embryo roi_id → track_id assignments (updated in-place).
     spurious_ids : set[int]
         Track IDs pre-classified as spurious (excluded from matching).
     embryo_rois : np.ndarray
         Shape (N, 4), each row ``[x1, y1, x2, y2]``.  Row index matches roi_id.
+    hatch_window_before : int
+        Frames before hatching_at_frame to include as candidates.
+    hatch_window_after : int
+        Frames after hatching_at_frame to include as candidates.
+    match_radius : float
+        Maximum distance (px) from embryo centroid to track first position.
 
     Returns
     -------
     dict[int, int]
-        The updated *embryo_to_track* mapping (same object, returned for convenience).
+        The updated *embryo_to_track* mapping (same object).
     """
     already_assigned: set[int] = set(embryo_to_track.values())
     available: set[int] = set(tracks.keys()) - spurious_ids - already_assigned
 
     for emb in embryos:
-        roi_id = emb['roi_id']
+        roi_id  = emb['roi_id']
+        hatch_f = emb.get('hatching_at_frame', -1)
         if roi_id in embryo_to_track:
             continue
         if roi_id >= len(embryo_rois):
             continue
+        if hatch_f < 0:
+            continue
 
         x1, y1, x2, y2 = (float(v) for v in embryo_rois[roi_id])
         ecx, ecy = float(emb['cx']), float(emb['cy'])
+        lo = hatch_f - hatch_window_before
+        hi = hatch_f + hatch_window_after
 
         candidates = [
             tracks[tid] for tid in available
-            if x1 <= tracks[tid].first_cx <= x2 and y1 <= tracks[tid].first_cy <= y2
+            if tracks[tid].first_frame >= _EARLY_HATCH_FRAMES
+            and not tracks[tid].fov_return
+            and lo <= tracks[tid].first_frame <= hi
+            and _dist(ecx, ecy, tracks[tid].first_cx, tracks[tid].first_cy) <= match_radius
+            and x1 <= tracks[tid].first_cx <= x2
+            and y1 <= tracks[tid].first_cy <= y2
         ]
         if not candidates:
             continue
 
         candidates.sort(key=lambda t: _dist(ecx, ecy, t.first_cx, t.first_cy))
-        best = candidates[0]
+        preferred = [t for t in candidates
+                     if not _has_retreat_successor(t, candidates, ecx, ecy, retreat_radius)]
+        best = (preferred or candidates)[0]
         embryo_to_track[roi_id] = best.track_id
         available.discard(best.track_id)
 
@@ -706,8 +783,19 @@ def main() -> None:
         help='Pixel radius for embryo→track matching (default: 80)',
     )
     parser.add_argument(
-        '--hatch-window', type=int, default=50,
-        help='Frames either side of hatch event to search for candidates (default: 50)',
+        '--retreat-radius', type=float, default=25.0, dest='retreat_radius',
+        help='Max embryo distance (px) for a successor track to trigger the retreat filter '
+             '(default: 25); a short track is skipped when a longer track also within this '
+             'radius starts after it ends, indicating the worm retreated into the egg',
+    )
+    parser.add_argument(
+        '--hatch-window-before', type=int, default=50, dest='hatch_window_before',
+        help='Frames before hatch event to search for candidates (default: 50)',
+    )
+    parser.add_argument(
+        '--hatch-window-after', type=int, default=600, dest='hatch_window_after',
+        help='Frames after hatch event to search for candidates (default: 600); '
+             'large to handle worms that retreat into the egg and hatch fully later',
     )
     parser.add_argument(
         '--fov-boundary', type=int, default=50,
@@ -776,9 +864,11 @@ def main() -> None:
         print("Matching embryos to tracks ...")
         embryo_to_track = _match_embryos_to_tracks(
             embryos, tracks,
-            spurious_ids = spurious_ids,
-            match_radius = args.match_radius,
-            hatch_window = args.hatch_window,
+            spurious_ids        = spurious_ids,
+            match_radius        = args.match_radius,
+            hatch_window_before = args.hatch_window_before,
+            hatch_window_after  = args.hatch_window_after,
+            retreat_radius      = args.retreat_radius,
         )
         print(f"  {len(embryo_to_track)} embryo→track matches (centroid/hatch-window pass)")
 
@@ -786,6 +876,10 @@ def main() -> None:
         if embryo_rois_path.exists():
             _match_by_roi_origin(
                 embryos, tracks, embryo_to_track, spurious_ids, embryo_rois,
+                hatch_window_before = args.hatch_window_before,
+                hatch_window_after  = args.hatch_window_after,
+                match_radius        = args.match_radius,
+                retreat_radius      = args.retreat_radius,
             )
             print(f"  {len(embryo_to_track)} embryo→track matches (after ROI-origin pass)")
 

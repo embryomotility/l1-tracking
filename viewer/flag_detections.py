@@ -57,6 +57,9 @@ KEY_NEXT_100    = ord("K")
 KEY_FLAG        = ord("f")
 KEY_SAVE        = ord("s")
 
+VALID_KEYS = {KEY_QUIT, 27, KEY_TOGGLE_ROIS, KEY_PREV_FRAME, KEY_NEXT_FRAME,
+              KEY_PREV_100, KEY_NEXT_100, KEY_FLAG, KEY_SAVE}
+
 KEYMAP_LABEL = "j/k: prev/next  J/K: -/+100  r: ROIs  f: flag/unflag  s: save  q: quit"
 
 COLOR_FLAGGED   = (0, 0, 220)    # red (BGR) for flagged border / text
@@ -290,7 +293,15 @@ def main() -> None:
     dirty = False
     print(f"  Loaded {len(flagged)} previously flagged frames.")
 
-    cv2.namedWindow("flag_detections", cv2.WINDOW_AUTOSIZE)
+    cv2.namedWindow("flag_detections", cv2.WINDOW_NORMAL)
+    canvas_w = int(img_shape[1] * scale)
+    canvas_h = int(img_shape[0] * scale) + INFO_PANEL_HEIGHT + KEYMAP_HEIGHT
+    cv2.resizeWindow("flag_detections", canvas_w, canvas_h)
+    # Flush any spurious events generated during window creation.
+    while cv2.waitKey(1) != -1:
+        pass
+
+    shift_held = False
 
     while True:
         canvas = render_flag_frame(
@@ -302,7 +313,18 @@ def main() -> None:
         )
         cv2.imshow("flag_detections", canvas)
 
-        key = cv2.waitKey(0) & 0xFF
+        raw_key = cv2.waitKey(30)
+        if raw_key == -1:
+            continue
+        key = raw_key & 0xFF
+        if raw_key in (225, 226):   # Left / Right Shift keycodes
+            shift_held = True
+            continue
+        if shift_held and ord('a') <= key <= ord('z'):
+            key -= 32
+        shift_held = False
+        if key not in VALID_KEYS:
+            continue
 
         if key in (KEY_QUIT, 27):  # q or Esc
             if dirty:
