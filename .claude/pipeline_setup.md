@@ -153,18 +153,7 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
       ```
 8. Run tracker
     - `scripts/run_l1_tracking.py` — Kalman + Hungarian multi-target tracker; outputs `trajectories.csv`, `skeletons.csv`, `metrics.csv`, `occlusions.csv`
-9. Manually link broken tracklets and correct track-identity swaps.
-    - `viewer/link_tracklets.py` — OpenCV viewer with two correction modes:
-        - **Link mode** (`l`): click a track (white ring), then click a second track to link them as a continuation. `[`/`]` jump to first/last frame of selected track.
-        - **Swap mode** (`x`): navigate to the frame where two worms crossed and swapped identities, then click both tracks. Orange rings mark swap events. Side panel lists both links and swaps.
-        - `u` undoes the last link (in link mode) or last swap (in swap mode). `s` saves both. Auto-saves on quit.
-    - Corrections are stored only in `*_linked.csv` working copies; original tracker outputs (`trajectories.csv`, `skeletons.csv`, `metrics.csv`) are never modified.
-    - After reviewing all tracklets, apply corrections:
-      ```
-      python scripts/apply_tracklet_links.py -d <dataset_root> [--dry-run]
-      ```
-      Loads `tracklet_swaps.json` (applied first, frame-conditional exchange) and `tracklet_links.json` (union-find chain merge). Rewrites `trajectories_linked.csv`, `skeletons_linked.csv`, `metrics_linked.csv`, and appends ground-truth link pairs to `$EMOTILITY_ROOT/training/l1/mlp_tracker/link_pairs.csv`.
-10. Aggregate embryo detections and larval tracks into a coherent worm index.
+9. Aggregate embryo detections and larval tracks into a coherent worm index.
     - `scripts/aggregate_embryo_tracks.py` — links each embryo to its primary larval track, identifies spurious short tracks produced during hatching, and flags FOV exits/re-entries:
       ```
       python scripts/aggregate_embryo_tracks.py -d <dataset_root> [--dry-run]
@@ -176,5 +165,22 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
         - `processing/worm_index.csv` — one row per worm: `worm_id, embryo_id, hatch_frame, embryo_cx, embryo_cy, primary_track_id, first_larval_frame, last_larval_frame, left_fov, fov_return, pre_existing, n_spurious_tracks`
         - `processing/worm_tracks.csv` — per-frame trajectory keyed by `worm_id` (spurious tracks excluded): `worm_id, frame_idx, timestamp, cx, cy, speed, occluded`
     - Matching logic: for each embryo with a known hatch frame, candidate tracks are those whose first appearance falls within `--hatch-window` frames. Short tracks (`< --min-track-frames`) near the embryo are labelled spurious. The nearest non-spurious candidate within `--match-radius` is assigned as the primary track. Matching is greedy in hatch-frame order.
-    - FOV exits (`left_fov=1`): track's last position within `--fov-boundary` px of image edge. FOV returns (`fov_return=1`): non-frame-0 track whose first position is near the edge. Re-entry tracks are not auto-linked to the original worm; use `link_tracklets.py` + `apply_tracklet_links.py` before re-running aggregation if re-linking is desired.
+    - FOV exits (`left_fov=1`): track's last position within `--fov-boundary` px of image edge. FOV returns (`fov_return=1`): non-frame-0 track whose first position is near the edge.
     - Unmatched tracks (no embryo match) receive `embryo_id=-1`. Pre-existing larvae at frame 0 are flagged `pre_existing=1`.
+10. Initialize the dense worm-track array.
+    - `scripts/init_worm_tracks.py` — seeds `worm_tracks.npy` from `worm_index.csv` using each worm's `primary_track_id` (or embryo proximity search as fallback), propagating each track through its full contiguous extent:
+      ```
+      python scripts/init_worm_tracks.py -d <dataset_root> [--window 50] [--match-radius 80]
+      ```
+    - Writes:
+        - `processing/worm_tracks.npy` — dense `(W, T, 3)` float32 array indexed by `(worm_idx, frame_idx)` with values `[track_id, cx, cy]`; `-1` means unassigned
+        - `processing/worm_tracks_assigned.csv` — human-readable companion: `worm_id, frame_idx, track_id, cx, cy` (assigned frames only)
+    - Use `--overwrite` to replace an existing file.
+11. Manually assign and correct tracks per worm.
+    - `viewer/assign_worm_tracks.py` — worm-centered OpenCV viewer; cycle through worms and click the correct detection at each frame:
+      ```
+      python viewer/assign_worm_tracks.py -d <dataset_root> [--start-worm 1]
+      ```
+    - Key bindings: `h`/`l` prev/next worm (jumps to `first_larval_frame`); `j`/`k` prev/next frame; `J`/`K` ±10 frames; `[`/`]` first/last assigned frame; `{`/`}` larval span; **left-click** assigns clicked track to current worm at current frame; **right-click** clears frame; `f`/`b` fill forward/backward through consecutive frames of the same track; `F` fill both directions; `x` clear frame; `X` clear all for current worm; `u`/`U` undo click/fill; `e` toggle embryo marker (cyan = assigned, red = unassigned); `a` toggle all-worm overlay; `s` save; `q` quit (auto-saves).
+    - Output is written directly to `worm_tracks.npy` + companion CSV on save. No upstream files are modified.
+    - **Iterative correction:** re-open the viewer at any time to fix errors — no need to rerun upstream steps.

@@ -167,7 +167,7 @@ def _load_worm_tracks(data_dir: str) -> tuple[dict[int, list[dict]], dict[int, l
 
 
 def _duration_min(row: dict, tracks: dict[int, list[dict]]) -> Optional[float]:
-    """Return track duration in minutes for a worm index row.
+    """Return post-hatch duration in minutes for a worm index row.
 
     For embryo-matched worms, duration is measured from hatch to the last
     tracked frame.  For pre-existing worms it spans the full track.  Returns
@@ -200,7 +200,63 @@ def _duration_min(row: dict, tracks: dict[int, list[dict]]) -> Optional[float]:
     return (end_f - start_f) * _FRAME_INTERVAL_S / 60.0
 
 
-def _make_title(row: dict, dur: Optional[float], track_ids: Optional[list[int]]) -> str:
+def _dispersal_time_min(
+    row: dict,
+    tracks: dict[int, list[dict]],
+    dispersal_px: float = 80.0,
+) -> Optional[tuple[float, float, float]]:
+    """Return dispersal info for a worm index row.
+
+    For embryo-matched worms the reference point is the embryo centroid.
+    For pre-existing worms (no embryo association) the reference point is the
+    worm's first tracked position.  Dispersal time is the duration from the
+    first frame at which the worm centroid exceeds *dispersal_px* pixels from
+    the reference point to the last tracked frame.
+
+    Parameters
+    ----------
+    row : dict
+        One row from worm_index.csv.
+    tracks : dict[int, list[dict]]
+        Per-worm trajectory rows from worm_tracks.csv.
+    dispersal_px : float
+        Distance threshold in pixels.
+
+    Returns
+    -------
+    tuple[float, float, float] or None
+        ``(dispersal_time_min, cx, cy)`` where ``cx, cy`` is the worm
+        centroid at the dispersal frame, or None if the threshold is never
+        reached or trajectory data are missing.
+    """
+    wid = int(row['worm_id'])
+    wrows = tracks.get(wid)
+    if not wrows:
+        return None
+
+    ecx = float(row['embryo_cx'])
+    ecy = float(row['embryo_cy'])
+    if ecx >= 0 and ecy >= 0:
+        ref_x, ref_y = ecx, ecy
+    else:
+        # Pre-existing worm: use initial tracked position as reference.
+        ref_x = float(wrows[0]['cx'])
+        ref_y = float(wrows[0]['cy'])
+
+    end_f = int(wrows[-1]['frame_idx'])
+    for r in wrows:
+        dx = float(r['cx']) - ref_x
+        dy = float(r['cy']) - ref_y
+        if math.hypot(dx, dy) > dispersal_px:
+            dispersal_f = int(r['frame_idx'])
+            disp_min = (end_f - dispersal_f) * _FRAME_INTERVAL_S / 60.0
+            return (disp_min, float(r['cx']), float(r['cy']))
+
+    return None
+
+
+def _make_title(row: dict, dur: Optional[float], disp: Optional[float],
+                track_ids: Optional[list[int]]) -> str:
     """Build a compact subplot title.
 
     Parameters
@@ -208,7 +264,9 @@ def _make_title(row: dict, dur: Optional[float], track_ids: Optional[list[int]])
     row : dict
         One row from worm_index.csv.
     dur : float or None
-        Duration in minutes.
+        Post-hatch duration in minutes.
+    disp : float or None
+        Dispersal time in minutes (time from first >80 px departure to end).
     track_ids : list[int] or None
         All tracker track IDs aggregated into this worm; None if unavailable.
 
@@ -233,8 +291,9 @@ def _make_title(row: dict, dur: Optional[float], track_ids: Optional[list[int]])
         tid = int(row['primary_track_id'])
         label += f"\nT{tid}" if tid >= 0 else "\nT—"
 
-    if dur is not None:
-        label += f"  {dur:.1f} min"
+    dur_str = f"{dur:.1f}" if dur is not None else "—"
+    disp_str = f"{disp:.1f}" if disp is not None else "—"
+    label += f"\npost-hatch: {dur_str} min  dispersal: {disp_str} min"
     return label
 
 
@@ -282,6 +341,9 @@ def validate_worm_tracks(data_dir: str) -> None:
         wid = int(row['worm_id'])
         wrows = tracks.get(wid, [])
         dur = _duration_min(row, tracks)
+        disp_result = _dispersal_time_min(row, tracks)
+        disp_min = disp_result[0] if disp_result is not None else None
+        disp_cx, disp_cy = (disp_result[1], disp_result[2]) if disp_result is not None else (None, None)
         # Expand each canonical track_id to all original IDs that were linked into it.
         canonical_tids = worm_track_ids.get(wid) or []
         all_tids: list[int] = sorted({
@@ -289,7 +351,7 @@ def validate_worm_tracks(data_dir: str) -> None:
             for ctid in canonical_tids
             for orig in link_expansion.get(ctid, [ctid])
         }) or None
-        title = _make_title(row, dur, all_tids)
+        title = _make_title(row, dur, disp_min, all_tids)
 
         if wrows:
             frames = np.array([int(r['frame_idx']) for r in wrows], dtype=float)
@@ -306,6 +368,10 @@ def validate_worm_tracks(data_dir: str) -> None:
                     markeredgecolor='black', markeredgewidth=0.8, zorder=5)
             ax.plot(cx[-1], cy[-1], 'x', color='red', markersize=6,
                     markeredgewidth=1.2, zorder=5)
+            # Mark dispersal onset (diamond).
+            if disp_cx is not None:
+                ax.plot(disp_cx, disp_cy, 'D', color='yellow', markersize=5,
+                        markeredgecolor='black', markeredgewidth=0.6, zorder=5)
 
         # Embryo centroid if available.
         ecx = float(row['embryo_cx'])
