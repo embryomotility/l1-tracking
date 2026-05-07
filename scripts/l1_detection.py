@@ -107,7 +107,7 @@ def _save_frame(
         boxes: np.ndarray,
         masks,
         labels,
-        data_dir: str,
+        out_dir: str,
         path_rois_fn,
         path_masks_fn,
         path_labels_fn,
@@ -124,8 +124,9 @@ def _save_frame(
         Binary masks for each detection; ``None`` if no detections.
     labels : np.ndarray or None
         Class labels for each detection; ``None`` if no detections.
-    data_dir : str
-        Root data directory.
+    out_dir : str
+        Directory under which outputs are written (may differ from data_dir
+        when ``--out-dir`` is supplied).
     path_rois_fn : callable
         Detector-specific path function for ROI files.
     path_masks_fn : callable
@@ -133,17 +134,17 @@ def _save_frame(
     path_labels_fn : callable
         Detector-specific path function for label files.
     """
-    np.save(str(path_rois_fn(i, data_dir)), boxes)
+    np.save(str(path_rois_fn(i, out_dir)), boxes)
     if masks is not None:
         payload = {
             'boxes': boxes.tolist(),
             'labels': labels.tolist() if labels is not None else [],
             'masks': encode_masks(masks),
         }
-        with open(str(path_masks_fn(i, data_dir)), 'w') as fh:
+        with open(str(path_masks_fn(i, out_dir)), 'w') as fh:
             json.dump(payload, fh)
     if labels is not None:
-        np.save(str(path_labels_fn(i, data_dir)), labels)
+        np.save(str(path_labels_fn(i, out_dir)), labels)
 
 
 def detect(
@@ -155,6 +156,10 @@ def detect(
         threshold: float = 0.5,
         crop_h: int = 0,
         crop_w: int = 0,
+        out_dir: Optional[str] = None,
+        clahe: bool = False,
+        clahe_clip: float = 2.0,
+        clahe_tile: int = 8,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Run Mask R-CNN detection over all frames and save per-frame results.
@@ -162,10 +167,11 @@ def detect(
     Reads raw BF frames from the NDTiff grid via ``<data_dir>/bf_pointer``
     (no background subtraction — inference preprocessing must match training).
 
-    Per-frame outputs are written to detector-specific subdirectories:
+    Per-frame outputs are written to detector-specific subdirectories under
+    *out_dir* (defaults to *data_dir* when not supplied):
 
-    * embryo: ``<data_dir>/processing/embryo/{rois,masks,labels}/``
-    * larva:  ``<data_dir>/processing/larval/{rois,masks,labels}/``
+    * embryo: ``<out_dir>/processing/embryo/{rois,masks,labels}/``
+    * larva:  ``<out_dir>/processing/larval/{rois,masks,labels}/``
 
     Frames are processed sequentially — load, infer, save — one at a time
     to avoid combined CPU+GPU power spikes that can trigger thermal or PSU
@@ -178,7 +184,7 @@ def detect(
     Parameters
     ----------
     data_dir : str
-        Root data directory.
+        Root data directory (source of BF images).
     detector : str
         Which detector to run: ``'embryo'`` or ``'larva'``.
     model_path : str
@@ -193,17 +199,30 @@ def detect(
         Center-crop height in pixels; 0 disables cropping (default 0).
     crop_w : int
         Center-crop width in pixels; 0 disables cropping (default 0).
+    out_dir : str, optional
+        Root directory for detection outputs.  Defaults to *data_dir* so
+        existing behaviour is preserved.  Supply a different path to write
+        an experimental run without overwriting the baseline data.
+    clahe : bool
+        Apply CLAHE contrast enhancement before inference (default False).
+    clahe_clip : float
+        CLAHE clip limit (default 2.0).
+    clahe_tile : int
+        CLAHE tile grid size in pixels, square (default 8).
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
     if logger is None:
         logger = setup_logging(data_dir, f'l1-detection-{detector}')
 
+    out_dir = out_dir or data_dir
     cfg = _DETECTOR_CFG[detector]
 
     grid = NDTiffGrid(path_bf_pointer(data_dir))
     n_frames = grid.sequence_size()
     logger.info(f'Loaded NDTiffGrid: {n_frames} frames, shape {grid.array_shape()}')
+    if out_dir != data_dir:
+        logger.info(f'Output redirected to: {out_dir}')
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     logger.info(f'Using device: {device}')
@@ -217,6 +236,12 @@ def detect(
         box_detections_per_img=20,
     )
 
+    clahe_obj = None
+    if clahe:
+        clahe_obj = cv2.createCLAHE(clipLimit=clahe_clip,
+                                     tileGridSize=(clahe_tile, clahe_tile))
+        logger.info(f'CLAHE enabled: clip={clahe_clip}, tile={clahe_tile}')
+
     box_dims = (roi_x, roi_y)
     img_dims = (crop_h, crop_w) if (crop_h > 0 and crop_w > 0) else grid.array_shape()
     if crop_h > 0 and crop_w > 0:
@@ -227,6 +252,11 @@ def detect(
         x0, y0 = 0, 0
         if crop_h > 0 and crop_w > 0:
             raw, x0, y0 = center_crop_frame(raw, crop_h, crop_w)
+
+        if clahe_obj is not None:
+            if raw.dtype != np.uint8:
+                raw = (raw / raw.max() * 255).astype(np.uint8) if raw.max() > 0 else raw.astype(np.uint8)
+            raw = clahe_obj.apply(raw)
 
         tensor = _to_tensor(raw).to(device)
         with torch.no_grad():
@@ -240,7 +270,7 @@ def detect(
             boxes[:, [0, 2]] += x0
             boxes[:, [1, 3]] += y0
 
-        _save_frame(i, boxes, masks, labels, data_dir,
+        _save_frame(i, boxes, masks, labels, out_dir,
                     cfg['path_rois'], cfg['path_masks'], cfg['path_labels'])
 
     logger.info(f'{detector} detection complete.')
@@ -453,6 +483,10 @@ def parallel_detect(
         num_jobs: int = 1,
         crop_h: int = 0,
         crop_w: int = 0,
+        out_dir: Optional[str] = None,
+        clahe: bool = False,
+        clahe_clip: float = 2.0,
+        clahe_tile: int = 8,
         logger: Optional[logging.Logger] = None,
         **kwargs) -> None:
     """Run detection on a chunk of frames identified by *job_id* / *num_jobs*.
@@ -469,7 +503,7 @@ def parallel_detect(
     Parameters
     ----------
     data_dir : str
-        Root data directory.
+        Root data directory (source of BF images).
     detector : str
         Which detector to run: ``'embryo'`` or ``'larva'``.
     model_path : str
@@ -488,12 +522,21 @@ def parallel_detect(
         Center-crop height in pixels; 0 disables cropping (default 0).
     crop_w : int
         Center-crop width in pixels; 0 disables cropping (default 0).
+    out_dir : str, optional
+        Root directory for detection outputs.  Defaults to *data_dir*.
+    clahe : bool
+        Apply CLAHE contrast enhancement before inference (default False).
+    clahe_clip : float
+        CLAHE clip limit (default 2.0).
+    clahe_tile : int
+        CLAHE tile grid size in pixels, square (default 8).
     logger : logging.Logger, optional
         Logger instance; created automatically if not provided.
     """
     if logger is None:
         logger = setup_logging(data_dir, f'l1-detection-{detector}-{job_id}')
 
+    out_dir = out_dir or data_dir
     cfg = _DETECTOR_CFG[detector]
 
     grid = NDTiffGrid(path_bf_pointer(data_dir))
@@ -507,6 +550,8 @@ def parallel_detect(
     chunk = chunks[job_id]
 
     logger.info(f'Job {job_id}/{num_jobs} ({detector}): processing {len(chunk)} frames')
+    if out_dir != data_dir:
+        logger.info(f'Output redirected to: {out_dir}')
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     logger.info(f'Using device: {device}')
@@ -518,6 +563,13 @@ def parallel_detect(
         rpn_post_nms_top_n_test=100,
         box_detections_per_img=20,
     )
+
+    clahe_obj = None
+    if clahe:
+        clahe_obj = cv2.createCLAHE(clipLimit=clahe_clip,
+                                     tileGridSize=(clahe_tile, clahe_tile))
+        logger.info(f'CLAHE enabled: clip={clahe_clip}, tile={clahe_tile}')
+
     box_dims = (roi_x, roi_y)
     img_dims = (crop_h, crop_w) if (crop_h > 0 and crop_w > 0) else grid.array_shape()
     if crop_h > 0 and crop_w > 0:
@@ -528,6 +580,11 @@ def parallel_detect(
         x0, y0 = 0, 0
         if crop_h > 0 and crop_w > 0:
             raw, x0, y0 = center_crop_frame(raw, crop_h, crop_w)
+
+        if clahe_obj is not None:
+            if raw.dtype != np.uint8:
+                raw = (raw / raw.max() * 255).astype(np.uint8) if raw.max() > 0 else raw.astype(np.uint8)
+            raw = clahe_obj.apply(raw)
 
         tensor = _to_tensor(raw).to(device)
         with torch.no_grad():
@@ -541,7 +598,7 @@ def parallel_detect(
             boxes[:, [0, 2]] += x0
             boxes[:, [1, 3]] += y0
 
-        _save_frame(i, boxes, masks, labels, data_dir,
+        _save_frame(i, boxes, masks, labels, out_dir,
                     cfg['path_rois'], cfg['path_masks'], cfg['path_labels'])
 
     logger.info(f'Job {job_id} ({detector}) complete.')
@@ -629,6 +686,32 @@ if __name__ == '__main__':
                         default=0,
                         required=False,
                         help='Center-crop width in pixels before inference (0 = no crop, default: 0)')
+
+    parser.add_argument('--out-dir',
+                        dest='out_dir',
+                        default=None,
+                        required=False,
+                        help='Write detection outputs here instead of data_dir (reads still use data_dir)')
+
+    parser.add_argument('--clahe',
+                        dest='clahe',
+                        action='store_true',
+                        default=False,
+                        help='Apply CLAHE contrast enhancement before inference')
+
+    parser.add_argument('--clahe-clip',
+                        dest='clahe_clip',
+                        type=float,
+                        default=2.0,
+                        required=False,
+                        help='CLAHE clip limit (default: 2.0)')
+
+    parser.add_argument('--clahe-tile',
+                        dest='clahe_tile',
+                        type=int,
+                        default=8,
+                        required=False,
+                        help='CLAHE tile grid size in pixels, square (default: 8)')
 
     args = parser.parse_args()
     MODES[args.mode](**vars(args))
