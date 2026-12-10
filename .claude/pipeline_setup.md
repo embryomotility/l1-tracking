@@ -112,6 +112,8 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
     - **Duplicate suppression:** `predict_detection_bb` in `tracking/detection.py` applies greedy IoU NMS on fixed-size boxes after inference (`nms_iou_threshold=0.3` default) to prevent the same embryo receiving two overlapping detections. This is a post-processing step independent of training quality.
 2. Manually correct any detection errors in the first frame. 
     - `viewer/annotate_embryos.py` — interactive click-to-place ROI tool; saves corrected rois/masks/labels to `processing/embryo/`
+    - Saving also rewrites `processing/embryo/rois_fixed.npy` with the corrected boxes (the original `detect_once` output is kept once as `rois_detected.npy`), so `validate_once`, the hatch classifier and aggregation all use the corrections. `roi_id` in `hatch_frames.json` is the row index in `rois_fixed.npy`.
+    - New boxes are always back-filled to frame 0; delete the old box at frame 0 (`d`) first if you are re-drawing an embryo.
     - After corrections, append the corrected frame(s) to the central training repository:
       ```
       python scripts/append_training_data.py \

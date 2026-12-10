@@ -28,12 +28,19 @@ On save ('s'), all active ROIs per frame are written to::
 These are **separate** from the combined tracking pipeline files and form the
 training dataset for the dedicated embryo detector.
 
+Saving also rewrites ``<data_dir>/processing/embryo/rois_fixed.npy`` with the
+boxes of the ROIs active at frame 0, so ``validate_once``, the hatch
+classifier and the aggregation step all see the corrections.  The original
+``detect_once`` output is kept once as ``rois_detected.npy``.  Rows of
+``rois_fixed.npy`` match the ``roi_id`` values in ``hatch_frames.json``.
+
 Usage:
     python viewer/annotate_embryos.py -d <data_dir> [--roi-size 40] [--zoom 1.5]
 """
 
 import argparse
 import json
+import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -251,6 +258,51 @@ def _roi_to_box(roi: EmbryoROI, img_h: int, img_w: int) -> np.ndarray:
     x2 = min(img_w, roi.x2_full)
     y2 = min(img_h, roi.y2_full)
     return np.array([x1, y1, x2, y2], dtype=np.int32)
+
+
+def fixed_roi_list(annotations: list[EmbryoROI]) -> list[EmbryoROI]:
+    """Return the ROIs that make up ``rois_fixed.npy`` (active at frame 0).
+
+    Parameters
+    ----------
+    annotations : list of EmbryoROI
+        All annotation objects.
+
+    Returns
+    -------
+    list of EmbryoROI
+        ROIs active at frame 0 in annotation order; deleted ROIs are excluded.
+        The position in this list is the ROI's ``roi_id``.
+    """
+    return active_rois(annotations, 0)
+
+
+def fixed_roi_boxes(
+    annotations: list[EmbryoROI],
+    img_h: int,
+    img_w: int,
+) -> np.ndarray:
+    """Return the ``rois_fixed.npy`` array for *annotations*.
+
+    Parameters
+    ----------
+    annotations : list of EmbryoROI
+        All annotation objects.
+    img_h : int
+        Full-resolution image height (for clamping).
+    img_w : int
+        Full-resolution image width (for clamping).
+
+    Returns
+    -------
+    np.ndarray
+        Shape ``(N, 4)`` int32 array of ``[x1, y1, x2, y2]`` boxes, one row per
+        entry of :func:`fixed_roi_list`.
+    """
+    rois = fixed_roi_list(annotations)
+    if not rois:
+        return np.zeros((0, 4), dtype=np.int32)
+    return np.stack([_roi_to_box(r, img_h, img_w) for r in rois]).astype(np.int32)
 
 
 def _make_placeholder_mask(box_h: int, box_w: int) -> np.ndarray:
@@ -773,6 +825,9 @@ def _save_all_frames(
     Existing embryo annotation files for a given frame are **overwritten** (the
     full active set for that frame is authoritative).
 
+    Also rewrites ``rois_fixed.npy`` (boxes active at frame 0), backing up the
+    original ``detect_once`` output to ``rois_detected.npy`` the first time.
+
     Parameters
     ----------
     annotations : list of EmbryoROI
@@ -836,7 +891,19 @@ def _save_all_frames(
     print(f"  Saved embryo annotations for {n_written} frames "
           f"(frames {first_frame}–{max_frame}) → {data_dir}/processing/embryo/")
 
-    # Write hatch-frame summary: one entry per ROI, keyed by creation order.
+    # Rewrite rois_fixed.npy so downstream steps see the corrections; keep the
+    # original detector output once as rois_detected.npy.
+    p_fixed = path_embryo_rois_fixed(data_dir)
+    p_detected = p_fixed.with_name("rois_detected.npy")
+    if p_fixed.exists() and not p_detected.exists():
+        shutil.copy2(str(p_fixed), str(p_detected))
+        print(f"  Backed up original detections → {p_detected}")
+    fixed_boxes = fixed_roi_boxes(annotations, img_h, img_w)
+    np.save(str(p_fixed), fixed_boxes)
+    print(f"  Wrote {len(fixed_boxes)} corrected boxes → {p_fixed}")
+
+    # Write hatch-frame summary: roi_id is the row index in rois_fixed.npy.
+    fixed_rois = fixed_roi_list(annotations)
     hatch_summary = [
         {
             "roi_id":           i,
@@ -845,13 +912,13 @@ def _save_all_frames(
             "created_at_frame": r.created_at_frame,
             "hatching_at_frame": r.hatching_at_frame,
         }
-        for i, r in enumerate(annotations)
+        for i, r in enumerate(fixed_rois)
     ]
     p_hatch = path_embryo_hatch_frames(data_dir)
     with open(str(p_hatch), "w") as fh:
         json.dump(hatch_summary, fh, indent=2)
-    n_hatched = sum(1 for r in annotations if r.hatching_at_frame is not None)
-    print(f"  Saved hatch-frame summary ({n_hatched}/{len(annotations)} hatched) → {p_hatch}")
+    n_hatched = sum(1 for r in fixed_rois if r.hatching_at_frame is not None)
+    print(f"  Saved hatch-frame summary ({n_hatched}/{len(fixed_rois)} hatched) → {p_hatch}")
 
 # ---------------------------------------------------------------------------
 # Entry point
