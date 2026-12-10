@@ -7,7 +7,10 @@ Interactive tool for annotating embryo positions to build embryo detector traini
 - *Click-drag* to draw an arbitrary bounding box.
 - An Otsu threshold mask is computed automatically on commit.
 
-ROIs defined at a given frame are carried forward to all subsequent frames.
+A new ROI is always back-filled to frame 0 (the mask is computed from the
+frame it is drawn on), so you can step forward to a frame where an embryo is
+cleanly visible and click it there; it applies to every frame from the start.
+To replace an existing box, delete the old one at frame 0 (``d``) first.
 
 **Other keys:**
 - ``t`` — toggle mask overlays.
@@ -474,7 +477,7 @@ def _make_mouse_cb(
                     y1_full=img_y - roi_half,
                     x2_full=img_x + roi_half,
                     y2_full=img_y + roi_half,
-                    created_at_frame=state.frame_idx,
+                    created_at_frame=0,
                 )
             else:
                 # Drag: use the drawn rectangle.
@@ -493,7 +496,7 @@ def _make_mouse_cb(
                 roi = EmbryoROI(
                     x1_full=fx0, y1_full=fy0,
                     x2_full=fx1, y2_full=fy1,
-                    created_at_frame=state.frame_idx,
+                    created_at_frame=0,
                 )
 
             if state.current_frame is not None:
