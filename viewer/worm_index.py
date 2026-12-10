@@ -69,6 +69,8 @@ KEY_PREV_FRAME    = ord("j")
 KEY_NEXT_FRAME    = ord("k")
 KEY_PREV_100      = ord("J")
 KEY_NEXT_100      = ord("K")
+KEY_PREV_100_ALT = ord(",")  # Shift is not reported by the Qt backend
+KEY_NEXT_100_ALT = ord(".")
 KEY_WORM_START    = ord("[")
 KEY_WORM_END      = ord("]")
 KEY_HATCH_FRAME   = ord("h")
@@ -78,7 +80,7 @@ KEY_TOGGLE_EMBRYOS = ord("e")
 KEY_CLEAR_SEL     = ord("c")
 
 KEYMAP_LABEL = (
-    "j/k: prev/next  J/K: -/+100  [/]: worm start/end  h: hatch frame  "
+    "j/k: prev/next  ,/.: -/+100  [/]: worm start/end  h: hatch frame  "
     "r: ROIs  t: tracks  e: embryos  c: clear  q: quit"
 )
 
@@ -842,11 +844,11 @@ def main() -> None:
             frame_idx = max(frame_idx - 1, 0)
             boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
-        elif key == KEY_NEXT_100:
+        elif key in (KEY_NEXT_100, KEY_NEXT_100_ALT):
             frame_idx = min(frame_idx + 100, n_frames - 1)
             boxes, masks, labels = _load_detections(frame_idx, data_dir)
 
-        elif key == KEY_PREV_100:
+        elif key in (KEY_PREV_100, KEY_PREV_100_ALT):
             frame_idx = max(frame_idx - 100, 0)
             boxes, masks, labels = _load_detections(frame_idx, data_dir)
 

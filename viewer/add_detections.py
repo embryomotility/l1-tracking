@@ -75,6 +75,8 @@ KEY_PREV_FRAME    = ord("j")
 KEY_NEXT_FRAME    = ord("k")
 KEY_PREV_100      = ord("J")
 KEY_NEXT_100      = ord("K")
+KEY_PREV_100_ALT = ord(",")  # Shift is not reported by the Qt backend
+KEY_NEXT_100_ALT = ord(".")
 KEY_TOGGLE_MASKS  = ord("t")
 KEY_BRUSH_MODE    = ord("e")
 KEY_BRUSH_BIGGER  = ord("]")
@@ -87,7 +89,7 @@ KEY_RETHRESHOLD   = ord("a")
 KEY_DELETE_BOX    = ord("d")
 
 KEYMAP_LABEL = (
-    "j/k: flagged  J/K: -/+100  t: masks  e: brush  w: paint/erase  "
+    "j/k: flagged  ,/.: -/+100  t: masks  e: brush  w: paint/erase  "
     "[/]: brush size  a: re-threshold  x: clear mask  d: delete box  "
     "u: undo  s: save  q: quit"
 )
@@ -1013,7 +1015,7 @@ def main() -> None:
                 if state.committed_boxes:
                     print(f"  Loaded {len(state.committed_boxes)} saved annotations "
                           f"for frame {frame_idx}.")
-        elif key == KEY_NEXT_100:
+        elif key in (KEY_NEXT_100, KEY_NEXT_100_ALT):
             if state.dirty:
                 _save_frame(frame_idx, state.committed_boxes, data_dir, img_h, img_w)
             frame_cursor = min(frame_cursor + 100, len(flagged_frames) - 1)
@@ -1025,7 +1027,7 @@ def main() -> None:
             if state.committed_boxes:
                 print(f"  Loaded {len(state.committed_boxes)} saved annotations "
                       f"for frame {frame_idx}.")
-        elif key == KEY_PREV_100:
+        elif key in (KEY_PREV_100, KEY_PREV_100_ALT):
             if state.dirty:
                 _save_frame(frame_idx, state.committed_boxes, data_dir, img_h, img_w)
             frame_cursor = max(frame_cursor - 100, 0)
