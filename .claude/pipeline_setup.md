@@ -100,6 +100,12 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
 ## Workflow for each dataset
 1. Detect embryos in the first frame using a trained detector.
     - `scripts/l1_detection.py` (mode: `detect_once`) — runs Mask R-CNN embryo detector on frame 0; saves fixed ROI boxes to `processing/embryo/rois_fixed.npy`
+    - **Example (embryo):** `--detector` is required for every mode. Use `--roi_x 40 --roi_y 40` for the embryo detector:
+      ```
+      python scripts/l1_detection.py -m detect_once --detector embryo -d <dataset_root> \
+          --model_path $EMOTILITY_ROOT/training/l1/embryo_maskrcnn/model/model_weights.pth \
+          --roi_x 40 --roi_y 40 --threshold 0.5 --crop_h 300 --crop_w 400
+      ```
     - `scripts/l1_detection.py` (mode: `validate_once`) — overlays saved ROI boxes on frame 0 and writes `validation/embryo_detection_frame0.png` for visual QC
     - **Center-crop preprocessing:** pass `--crop_h 300 --crop_w 400` to both modes; detector runs on the 300×400 center region only (where all embryos reside), then translates boxes back to full-image coordinates before saving. Requires the embryo model to have been trained with the same crop (see `training/embryo_maskrcnn.ini` `[preprocessing]` section). The larval detector (`detect` mode) runs on the full image — no crop args needed.
     - **Training:** `python scripts/objectdetector_maskrcnn.py train training/embryo_maskrcnn.ini` applies the crop automatically via the ini; `training/larva_maskrcnn.ini` has no `[preprocessing]` section so larval training uses the full image unchanged.
@@ -140,6 +146,12 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
       ```
 5. Detect larval worms across all frames
     - `scripts/l1_detection.py` (mode: `detect`) — runs Mask R-CNN larva detector over all frames; outputs masks/labels/ROIs to `processing/larval/`
+    - **Example (larva):** use `--roi_x 80 --roi_y 80` for the larva detector (the embryo detector uses 40). The checkpoint must be the 2-class larva model trained from `configs/larva_maskrcnn.ini`; older 3-class checkpoints (e.g. `models/scope_0/detection_maskrcnn_l1.pth`) fail with a size mismatch:
+      ```
+      python scripts/l1_detection.py -m detect --detector larva -d <dataset_root> \
+          --model_path $EMOTILITY_ROOT/training/l1/larva_maskrcnn/model/model_weights.pth \
+          --roi_x 80 --roi_y 80 --threshold 0.3
+      ```
 6. Manually identify all frames where larval detections were dropped.
     - `viewer/flag_detections.py` — keyboard-driven frame viewer (j/k navigate, f flag, s save); outputs `processing/flagged_frames.json`
 7. For each dropped frame manually annotate the larval ROIs.
