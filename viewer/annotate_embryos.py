@@ -26,7 +26,7 @@ These are **separate** from the combined tracking pipeline files and form the
 training dataset for the dedicated embryo detector.
 
 Usage:
-    python viewer/annotate_embryos.py -d <data_dir> [--roi-size 80] [--zoom 2.0]
+    python viewer/annotate_embryos.py -d <data_dir> [--roi-size 40] [--zoom 1.5]
 """
 
 import argparse
@@ -860,10 +860,10 @@ def main() -> None:
     )
     parser.add_argument("-d", "--data-dir", dest="data_dir", required=True,
                         help="Root data directory")
-    parser.add_argument("--roi-size", dest="roi_size", type=int, default=80,
-                        help="ROI side length in pixels for click-placed boxes (default: 80)")
-    parser.add_argument("--zoom", dest="zoom", type=float, default=2.0,
-                        help="Display zoom factor relative to fit-to-screen (default: 2.0)")
+    parser.add_argument("--roi-size", dest="roi_size", type=int, default=40,
+                        help="ROI side length in pixels for click-placed boxes (default: 40)")
+    parser.add_argument("--zoom", dest="zoom", type=float, default=1.5,
+                        help="Display zoom factor relative to fit-to-screen (default: 1.5)")
     args = parser.parse_args()
 
     data_dir = args.data_dir
