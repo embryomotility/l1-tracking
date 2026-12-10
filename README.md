@@ -1,6 +1,8 @@
 # l1-tracking
 Analysis pipeline for tracking of larval behavior post hatch.
 
+Documentation, including the order in which to run the scripts: [doc/TOC.md](doc/TOC.md).
+
 ## Pipeline overview
 
 The full L1 analysis pipeline runs in two stages driven by `pipeline.sh`:
