@@ -34,6 +34,9 @@ classifier and the aggregation step all see the corrections.  The original
 ``detect_once`` output is kept once as ``rois_detected.npy``.  Rows of
 ``rois_fixed.npy`` match the ``roi_id`` values in ``hatch_frames.json``.
 
+Boxes are labelled ``A<n>`` with ``n`` = that row number.  Deleting a box at
+frame 0 renumbers the later embryos; deleting at any later frame does not.
+
 Usage:
     python viewer/annotate_embryos.py -d <data_dir> [--roi-size 40] [--zoom 1.5]
 """
@@ -303,6 +306,42 @@ def fixed_roi_boxes(
     if not rois:
         return np.zeros((0, 4), dtype=np.int32)
     return np.stack([_roi_to_box(r, img_h, img_w) for r in rois]).astype(np.int32)
+
+
+def roi_labels(
+    annotations: list[EmbryoROI],
+    rois: list[EmbryoROI],
+) -> list[int]:
+    """Return the display number of each ROI in *rois*.
+
+    A ROI's number is its index in :func:`fixed_roi_list` (the row in
+    ``rois_fixed.npy`` and the ``roi_id`` in ``hatch_frames.json``).  Deleting a
+    ROI at frame 0 removes it from that list and renumbers the later embryos;
+    deleting it at any later frame leaves all numbers unchanged.
+
+    Parameters
+    ----------
+    annotations : list of EmbryoROI
+        All annotation objects.
+    rois : list of EmbryoROI
+        ROIs to number (typically those active at the current frame).
+
+    Returns
+    -------
+    list of int
+        One number per entry of *rois*.  ROIs missing from the fixed list
+        (not expected) are numbered after it.
+    """
+    index = {id(r): i for i, r in enumerate(fixed_roi_list(annotations))}
+    extra = len(index)
+    labels: list[int] = []
+    for r in rois:
+        if id(r) in index:
+            labels.append(index[id(r)])
+        else:
+            labels.append(extra)
+            extra += 1
+    return labels
 
 
 def _make_placeholder_mask(box_h: int, box_w: int) -> np.ndarray:
@@ -594,6 +633,7 @@ def _draw_manual_rois(
     frame_idx: int,
     show_rois: bool = True,
     show_masks: bool = True,
+    roi_ids: Optional[list[int]] = None,
 ) -> np.ndarray:
     """Overlay colour-coded rectangles (and optional mask fills) for annotated ROIs.
 
@@ -622,6 +662,9 @@ def _draw_manual_rois(
         When ``False``, skip all ROI overlays (boxes and masks).
     show_masks : bool
         When ``True``, draw semi-transparent mask fills before the outlines.
+    roi_ids : list of int or None
+        Number shown on each box (see :func:`roi_labels`); defaults to the
+        position in *rois*.
 
     Returns
     -------
@@ -664,7 +707,7 @@ def _draw_manual_rois(
         x1d, y1d, x2d, y2d = (box * scale).astype(int)
         cv2.rectangle(out, (x1d, y1d), (x2d, y2d), color, 2)
         cv2.putText(
-            out, f"A{i}", (x1d, max(y1d - 5, 10)),
+            out, f"A{roi_ids[i] if roi_ids is not None else i}", (x1d, max(y1d - 5, 10)),
             FONT, FONT_SCALE, color, FONT_THICKNESS, cv2.LINE_AA,
         )
     return out
@@ -714,6 +757,7 @@ def render_annotate_frame(
     show_masks: bool = True,
     drag_start: Optional[tuple[int, int]] = None,
     drag_current: Optional[tuple[int, int]] = None,
+    roi_ids: Optional[list[int]] = None,
 ) -> np.ndarray:
     """Compose the full display canvas with manual ROI overlays.
 
@@ -745,6 +789,8 @@ def render_annotate_frame(
         Mouse-down display position for live drag preview.
     drag_current : tuple or None
         Current mouse display position for live drag preview.
+    roi_ids : list of int or None
+        Number shown on each box (see :func:`roi_labels`).
 
     Returns
     -------
@@ -763,6 +809,7 @@ def render_annotate_frame(
     bgr_scaled = _draw_manual_rois(
         bgr_scaled, manual_rois, scale, img_h, img_w,
         delete_mode, frame_idx, show_rois=show_rois, show_masks=show_masks,
+        roi_ids=roi_ids,
     )
 
     if drag_start is not None and drag_current is not None:
@@ -987,6 +1034,7 @@ def main() -> None:
             show_masks=state.show_masks,
             drag_start=state.start_display,
             drag_current=state.current_display,
+            roi_ids=roi_labels(state.rois, rois_now),
         )
         cv2.imshow("annotate_embryos", canvas)
         state.needs_redraw = False

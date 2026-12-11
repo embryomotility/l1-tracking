@@ -13,6 +13,8 @@ from viewer.annotate_embryos import (
     _save_all_frames,
     fixed_roi_boxes,
     fixed_roi_list,
+    roi_labels,
+    active_rois,
 )
 
 
@@ -62,3 +64,29 @@ class TestSaveWritesFixedRois:
         # A second save must not overwrite the original backup.
         _save_all_frames([keep], str(tmp_path), 2000, 2000, max_frame=1)
         assert np.load(str(emb / "rois_detected.npy")).tolist() == orig.tolist()
+
+
+class TestRoiLabels:
+    """Numbers shown on boxes stay stable except for frame-0 deletes."""
+
+    @staticmethod
+    def _set() -> list[EmbryoROI]:
+        """Four ROIs with numpy masks (``==`` between them would raise)."""
+        return [_roi(10 + 100 * i, mask=np.ones((40, 40), np.uint8)) for i in range(4)]
+
+    def test_numbers_follow_annotation_order(self) -> None:
+        anns = self._set()
+        assert roi_labels(anns, active_rois(anns, 0)) == [0, 1, 2, 3]
+
+    def test_delete_at_frame_zero_renumbers_later_embryos(self) -> None:
+        anns = self._set()
+        anns[1].deleted_at_frame = 0
+        assert roi_labels(anns, active_rois(anns, 0)) == [0, 1, 2]
+        assert roi_labels(anns, active_rois(anns, 20)) == [0, 1, 2]
+
+    def test_delete_at_later_frame_keeps_numbers(self) -> None:
+        anns = self._set()
+        anns[1].deleted_at_frame = 5
+        assert roi_labels(anns, active_rois(anns, 0)) == [0, 1, 2, 3]
+        # After the delete, the survivors keep their original numbers.
+        assert roi_labels(anns, active_rois(anns, 10)) == [0, 2, 3]
