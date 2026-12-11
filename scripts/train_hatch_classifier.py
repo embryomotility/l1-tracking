@@ -463,6 +463,8 @@ def main(
     model = HatchClassifier(pretrained=True).to(dev)
     ckpt_dir = out.parent / 'checkpoints'
     log_dir = out.parent / 'logs'
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     _run_stage(
         stage=1, model=model,
