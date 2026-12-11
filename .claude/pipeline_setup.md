@@ -144,7 +144,7 @@ Initially, we will rely mostly on Tracker 1. But as Tracker 2 improves with trai
       ```
       python scripts/train_hatch_classifier.py \
           --data_dir $EMOTILITY_ROOT/training/l1/hatch_classifier \
-          --out_path $EMOTIVITY_ROOT/models/hatch_classifier/current_model/hatch.pth
+          --out_path $EMOTILITY_ROOT/models/hatch_classifier/current_model/hatch.pth
       ```
 5. Detect larval worms across all frames
     - `scripts/l1_detection.py` (mode: `detect`) — runs Mask R-CNN larva detector over all frames; outputs masks/labels/ROIs to `processing/larval/`
